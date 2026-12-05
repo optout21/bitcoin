@@ -289,6 +289,29 @@ undo writing, drain-and-flush, and fallback to sequential processing.
     is state proportional to the window instead of O(1).
 - **Utreexo**: ranges validated in parallel from accumulator commitments at the
   range boundaries. It needs those commitments; this proposal doesn't.
+- **sedited's Parallel Block Acceptance** (blog "Validation II",
+  https://thecharlatan.ch/Validation-II/; benchcoin PR #201 "Utxo partial order").
+  The closest prior art: a working implementation of a windowed pipeline. Detailed
+  analysis: `parallel-block-acceptance.md`.
+  - *Approach:* window blocks first *index* their outputs into a shared
+    WindowOutputs table. A block is validated once all lower blocks are indexed,
+    with its inputs resolved by position from WindowOutputs, the coin store or the
+    database, and `ConnectBlock` otherwise unchanged. UTXO changes are applied
+    **only in chain order**, at commit, to a sharded `CoinsStore` holding committed
+    state only.
+  - *Conflicts:* double spends between window blocks and BIP30 cases are invisible
+    to WindowOutputs. They surface at commit, where the affected blocks are taken
+    back and the failing block is retried alone, and that verdict is final.
+  - *Also:* file I/O moved off `cs_main`; a database write-out that lags the tip by
+    a height bound (no drain needed); a compact entry format with its own allocator.
+  - *Results:* blog: `-reindex-chainstate` to 975k in ~9 min vs ~130 min on master
+    (32 vcores). Benchcoin CI: ~10–20% faster.
+  - *Relation to this proposal:* the same pipeline shape (window, sharded store,
+    parallel validation, ordered commit, fallback). The key difference is that it
+    keeps speculative state out of the UTXO set entirely: it runs indexing out of
+    order rather than UTXO changes, so it needs no spent-but-not-yet-created
+    markers, and its validation gate (indexed rather than applied) is earlier. It
+    also already solves our open flushing question.
 
 ### Alternatives considered
 
