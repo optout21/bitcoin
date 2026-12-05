@@ -210,7 +210,98 @@ What our design still offers:
 5. **The custom allocator, huge pages and the 84-byte compact entries** are
    independent of parallelism. They may be worth separating out.
 
-## 6. Suggested next steps
+## 6. Possible split into smaller parts
+
+This split is based on the PR's commit titles and messages; the code was not read,
+so the dependencies are estimates. The PR also contains earlier refactors and an
+asynchronous block-processing queue (collapsed on the PR page, not analysed), which
+may change the picture.
+
+Principles:
+
+- **Width 1 first.** Normal operation in the PR already runs as "a window of one".
+  Almost all restructuring can land with the window fixed at 1, so behavior equals
+  master and review focuses on refactors. Parallelism comes last, in a smaller,
+  clearly scoped PR.
+- **Equivalence tests at every step:** same chainstate MuHash, byte-identical undo
+  files, and the same verdicts in invalid-block tests as master. For the final step,
+  compare window N against window 1.
+- **No unused code.** Helpers the PR introduces with "nothing uses X yet" (state
+  tables, utilities, `WriteRun`) land together with their first user.
+
+Validation impact levels:
+
+- **None:** does not touch validation or UTXO data.
+- **Indirect:** consensus rules are unchanged, but a bug could corrupt the UTXO set
+  or undo data, which is effectively a consensus failure (crash consistency, cache
+  semantics).
+- **Direct:** changes how `ConnectBlock` gets its inputs or reaches its verdict.
+
+Speedup ratings are qualitative estimates. There are no per-part measurements, so
+each part needs its own benchmark.
+
+| # | Part | Depends on | Expected speedup | Validation impact | Review weight |
+|---|---|---|---|---|---|
+| 1 | **Sorted flush batches**: write the coins database in key order | – | Low–medium: cheaper flushes (many with small dbcache, one big one with large dbcache) | None (same data, different order) | Light |
+| 2 | **LevelDB tuning** (level-1 size, level-0 file limits) | – | Low–medium: fewer write stalls with small dbcache | None (but the LevelDB subtree goes through its own upstream repo) | Light, but needs its own process |
+| 3 | **Transaction hashing from serialized bytes** | – | Low: less CPU in deserialization (reindex reads each block twice) | Direct but narrow: a wrong txid breaks consensus. Easy to verify with a fuzz test comparing against today's hashing | Light–medium |
+| 4 | **Block storage off `cs_main`**: reserve/write/mark, preallocate in the write, block-I/O pool, pruned files removed off-lock, reorg blocks read before the lock, assertions | – | None for `-reindex-chainstate`; medium for IBD (less lock contention with net processing) | Indirect: block and undo file integrity, pruning, crash recovery | Medium |
+| 5 | **Entry state transition table**, first used as assertions on today's `CCoinsViewCache` flags | – | None | Indirect, low (documents and checks the existing rules) | Light |
+| 6 | **Compact coin entry, `CellPool` allocator, huge pages** | 5 (or `CCoinsViewCache` directly) | Medium with small/medium dbcache: more coins fit, so fewer database reads and flushes | Indirect: the in-memory coin encoding must round-trip exactly. Huge pages need cross-platform testing | Medium |
+| 7 | **CoinsStore** (sharded, `ApplyConfirmed`, BlockApplyView), connected **sequentially** | 5, (6) | Low alone: sharding helps only once things run in parallel | Indirect, high: replaces the UTXO cache at the tip | Heavy |
+| 8 | **`ConnectTip` split** into Stage, Run and Publish; worker-task utilities; window state at width 1 | 7 | None | Indirect: refactor of the critical path, same behavior | Medium–heavy |
+| 9 | **`EffectsExecutor`**: undo data written asynchronously, `BlockConnected` decoupled | 8 | Low–medium: undo writes leave the critical path | Indirect: undo data must be on disk before a chainstate flush that depends on it | Medium |
+| 10 | **`BlockCache` + `ByteAccount`** memory budgets | 8 | Low for reindex (read-ahead); medium for IBD | None | Light |
+| 11 | **Non-blocking database writes**: `WriteRun` (state between two heads) + streaming write-out runs | 7 | Medium–high with small dbcache: flushes no longer stall block connection | Indirect, high: crash consistency, `ReplayBlocks` | Heavy |
+| 12 | **Database writes lagging the tip** by a height bound (`OWED`, `KeepWritten`, reorg rules) | 11 | Medium: short-lived coins never reach disk | Indirect, high: interacts with reorgs below the written head | Heavy |
+| 13 | **Inputs resolved by position** (`input_coins`) + per-block table of spent outpoints, used at width 1 | 8 | Low at width 1 (replaces the current prefetch) | **Direct, high:** changes how `ConnectBlock` sees inputs; double spends within a block are now detected by a new table (the territory of CVE-2018-17144) | Heavy |
+| 14 | **Enable the window**: WindowOutputs, the "indexed" gate, batched in-order commit, `TakeBackCommit`, retry alone. Behind `-connectwindow`, first for `-reindex-chainstate` | 13, preferably 11–12 | **High: the bulk of the reported gain** (the blog's ~9 vs ~130 min) | **Direct, highest:** verdicts inside the window are provisional, and correctness depends on take-back and retry | Heaviest |
+| 15 | **IBD networking**: receive pool, window-aware block requests from peers | 14 | High for IBD, if peers supply blocks fast enough | None for consensus; P2P behavior (stalling, DoS) is affected | Medium–heavy |
+
+Dependencies:
+
+```
+1, 2, 3, 4                 independent, any time
+5 ──► 6 ──► 7 ──► 8 ──► 9, 10
+            │      └──► 13 ──► 14 ──► 15
+            └──► 11 ──► 12 ─────┘ (preferably before 14)
+```
+
+What the order achieves:
+
+- **1–3:** independent, quick wins that can go upstream immediately and give a
+  measured baseline.
+- **4–6:** low-to-medium risk infrastructure that helps sequential sync too. Part 4
+  mostly matters for IBD, part 6 for low-memory nodes.
+- **7–10:** restructuring at width 1. The node behaves like master, so reviewers
+  check refactors, not new semantics. Little speedup alone, but everything later
+  depends on it.
+- **11–12:** removes flush stalls. These can go in parallel with 8–10, since they
+  only need 7. They are heavy for crash and reorg safety, but also improve
+  sequential sync.
+- **13:** the first change that **directly** affects validation, kept separate and at
+  width 1 so it can be compared with master in isolation.
+- **14:** the payoff. By then it adds only the window logic, on reviewed
+  foundations, and can be checked against width-1 results and fuzzed (window N vs
+  window 1).
+- **15:** last, because the P2P changes need their own review and testing.
+
+Observations:
+
+- **Speedup and risk are concentrated in step 14.** Most of the gain only appears
+  there, together with the highest risk. Everything before it mainly makes 14
+  smaller and easier to review. The independent gains (1–3, 6, 11–12) should be
+  measured separately, to tell how much comes from parallelism and how much from
+  the storage improvements. That may also explain the gap between the blog (~14×)
+  and CI (~1.2×).
+- **Only 13 and 14 directly affect validation.** Everything else is "indirect", and
+  its safety net is randomized comparison against `CCoinsViewCache`, plus crash and
+  reorg tests.
+- **Optional paths:** if 11–12 turn out too heavy, 14 can still land with today's
+  synchronous flushes (simpler, but block connection stalls during flushes).
+  Likewise, 6 is optional for 7.
+
+## 7. Suggested next steps
 
 1. Build PR #201 locally and reproduce `-reindex-chainstate` timings against
    master, at small and large dbcache and with several core counts.
