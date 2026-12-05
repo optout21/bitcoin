@@ -84,8 +84,8 @@ the spent coin.
 A worker takes one block and processes its transactions **in order**, so spends
 within a block resolve normally:
 
-- **Outputs:** insert a create entry carrying the `Coin` and the position
-  `(height, tx index)`. Unspendable outputs are skipped, as in `AddCoin`.
+- **Outputs:** insert an unspent coin. The `Coin` already carries its height.
+  Unspendable outputs are skipped, as in `AddCoin`.
 - **Inputs:** look up the outpoint.
   - **Found** (created below `L`, or by a block in the window that was already
     applied): consume it and **copy the coin into the block's input slot**
@@ -95,8 +95,9 @@ within a block resolve normally:
 
 Set-level checks happen here, at match time. They concern the set, not one block:
 
-- **Order:** create position < spend position, compared as `(height, tx index)`.
-  This catches spend-before-create across blocks in the window.
+- **Order:** the coin's height must be lower than the spend's height. This catches
+  spend-before-create across blocks in the window, including within the same block.
+  See §3.1 for why heights are enough.
 - **Double spend:** after a match, keep a *consumed tombstone* with the spend
   position until `L` passes it. A second spend that hits the tombstone is a
   violation. A spend arriving after the tombstone is dropped stays an unfilled slot,
@@ -147,17 +148,121 @@ deterministic, and costs about one window of latency.
 - **Signals:** `BlockConnected` subscribers (indexes, wallet) can be notified in
   order at commit time.
 
-## 3. Main engineering work
+## 3. Changes required
 
-1. **A concurrent UTXO cache.** `CCoinsViewCache` is single-threaded. Stage 2 needs a
-   set split into shards by outpoint hash, with a lock per shard, supporting
-   create/consume/mark/tombstone. Lookups below `L` can read the database in
-   parallel, as `CoinsViewOverlay` does with `PeekCoin`.
-2. **Splitting `ConnectBlock`.** Separate the checks (given a block plus its input
-   coins) from the view mutation, so the sequential path and stage 3 share one
-   implementation. Reviewers will scrutinize this refactor most.
-3. **The pipeline driver**, the window management, and the commit/flush/fallback
-   logic.
+### 3.1 UTXO set: spent-but-not-yet-created entries
+
+Today a lookup miss in `CCoinsViewCache` means "missing input", and the block fails.
+In the window, a miss may just mean the creating block hasn't been applied yet. The
+set therefore needs, per outpoint, one of these entry kinds:
+
+| Kind | Payload | Created when | Removed when |
+|---|---|---|---|
+| **Unspent coin** (as today) | `Coin` (`CTxOut`, `nHeight`, `fCoinBase`) + `DIRTY`/`FRESH` flags | an output is applied, or the coin is fetched from the base view | spent: erased if `FRESH`, otherwise left as a spent `DIRTY` entry so the flush deletes it from the database |
+| **Spend marker** (spent, not yet created) | spend height `h`; reference to the input slot `(h, tx, vin)` | an input finds no coin | the matching create arrives: the coin goes into the slot and both disappear. If the marker still exists when `L ≥ h`, the input is missing and the chain is invalid |
+| **Consumed tombstone** (optional) | spend height | a create and a marker match inside the window | `L` passes the spend height |
+
+Operation rules. Each operation touches exactly one key:
+
+- **Spend, coin present:** consume it as today and copy the `Coin` into the slot.
+  It is essential that spending a coin backed by the database leaves a spent
+  `DIRTY` entry (existing behavior). Otherwise a later double spend would fetch the
+  coin again from the database and succeed.
+- **Spend, nothing present:** insert a marker.
+- **Spend, a marker already present:** two spends of the same outpoint means a
+  double spend, so raise a violation.
+- **Spend, tombstone present:** double spend, raise a violation. Without tombstones,
+  this case falls through to "insert a marker". That marker is never filled and is
+  caught when `L` passes it. So tombstones only make detection earlier; soundness
+  doesn't depend on them.
+- **Create, nothing present:** insert an unspent coin (`FRESH` unless the database
+  may have the key).
+- **Create, marker present:** check `coin.nHeight < marker.h`. If it holds, fill the
+  slot and remove the marker (optionally leaving a tombstone). Otherwise it's a
+  spend-before-create violation. Heights suffice here: a block is applied
+  sequentially by one worker, so a valid same-block spend always finds its coin and
+  never creates a marker. A marker meeting a create from the same height is
+  therefore always an ordering violation.
+- **Create, unspent coin or tombstone present:** a duplicate outpoint (BIP30
+  territory). In windowed mode this is a violation. `IsBIP30Repeat` and the BIP30
+  ranges are handled sequentially (§2, stage 2).
+
+Invariants:
+
+- **Base lookups are safe.** The database holds the state at the last flush `F ≤ L`.
+  Coins created in `(F, L]` are in memory, so a miss in both memory and the database
+  is a genuine "not yet created, or missing".
+- **Markers and tombstones never reach the database.** Flushes only happen after the
+  window drains. At that point any remaining marker is already a violation and all
+  tombstones have expired. Assert this at flush time.
+- **Slot lifetime:** a marker refers to a slot owned by the pending-block record
+  (preallocated per input during stage 1, at a stable address). That record lives
+  until stage 4 commits the block.
+- **Memory accounting:** markers and tombstones count toward the cache size
+  (`-dbcache`).
+
+Representation. Recommended: keep `CCoinsCacheEntry` unchanged. Each shard holds
+two maps under one lock: the coin map, and a small *pending* map for markers and
+tombstones. Every create checks the pending map first, so both lookups happen
+atomically under the shard lock. This keeps the hot coins-cache code and the flush
+path free of the new states. The alternative is a new state and slot pointer in
+`CCoinsCacheEntry`, which makes every existing cache user deal with it.
+
+### 3.2 Concurrent sharded cache
+
+`CCoinsViewCache` is one `std::unordered_map`, and it is not safe for concurrent
+modification. A single global mutex would make stage 2 sequential again. Per-entry
+locks don't work, because inserts can rehash the map. Instead, the in-memory set is
+split into **shards**: N independent maps, each with its own mutex. An outpoint is
+assigned to a shard by `SaltedOutpointHasher` (`src/util/hasher.h`).
+
+```cpp
+struct Shard {
+    std::mutex mutex;
+    CCoinsMap coins;                                    // coins, as today
+    std::unordered_map<COutPoint, Pending> pending;     // markers, tombstones (§3.1)
+};
+std::array<Shard, 256> shards;  // shard = hasher(outpoint) % shards.size()
+```
+
+- **One shard per operation:** an outpoint always maps to the same shard, so every
+  operation on it (§3.1) runs under one lock. This makes "check pending, then coins"
+  atomic. No operation holds two shard locks, so there are no deadlocks.
+- **Low contention:** outpoints spread uniformly, and the salt prevents crafted
+  collisions. With N much larger than the number of workers (for example 256 shards
+  for 8–16 workers), two workers rarely want the same shard at the same time.
+- **Database reads outside the lock:** on a miss, release the lock, read the
+  database (`PeekCoin`-style, as in `CoinsViewOverlay`), then lock again and re-check
+  before inserting.
+- **Whole-set operations:** flushing and memory accounting walk all shards. Flushes
+  happen only after the window drains, so no workers are running. Each shard keeps a
+  usage counter, and these are summed on demand.
+- **Scope:** only the in-memory cache is sharded. The chainstate LevelDB stays a
+  single database, and a flush writes all shards in one batch. Shards are also not
+  assigned to threads: a worker processes a whole block and touches whatever shards
+  its outpoints map to.
+- **Alternatives:** shards owned by threads, with requests passed between threads
+  (no locks, but message queues, and one block's work spread across threads). Or a
+  lock-free concurrent hash map (a heavy dependency, and the two-map atomic step
+  becomes harder). Start with per-shard mutexes.
+
+Memory ordering for slots:
+1. A worker fills another block's slot under a shard lock.
+2. The creating block finishes stage 2, and `L` advances (a release).
+3. Stage 3 reads `L` (an acquire) before reading any slots.
+
+So the slots need no atomics of their own.
+
+### 3.3 Splitting `ConnectBlock`
+
+Separate the checks (given the block and its input coins) from the view mutation,
+so that the sequential path and stage 3 share one implementation. Reviewers will
+scrutinize this refactor most.
+
+### 3.4 Pipeline driver
+
+Window management, the low-water mark, the stage 3 worker pool, in-order commit and
+undo writing, drain-and-flush, and fallback to sequential processing.
 
 ## 4. Prior art
 
