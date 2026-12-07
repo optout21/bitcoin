@@ -4,6 +4,7 @@
 
 #include <doubledummy/key.h>
 
+#include <base58.h>
 #include <hash.h>
 #include <support/cleanse.h>
 
@@ -119,6 +120,15 @@ DDPubKey DDKey::GetPubKey() const
     return DDPubKey{XOnlyPubKey{m_keys[0].GetPubKey()}, XOnlyPubKey{m_keys[1].GetPubKey()}};
 }
 
+std::vector<unsigned char, secure_allocator<unsigned char>> DDKey::GetPrivKey() const
+{
+    assert(IsValid());
+    std::vector<unsigned char, secure_allocator<unsigned char>> ret;
+    ret.reserve(PRIVKEY_SIZE);
+    for (const CKey& key : m_keys) ret.insert(ret.end(), UCharCast(key.begin()), UCharCast(key.end()));
+    return ret;
+}
+
 bool DDKey::Sign(const uint256& msg, std::span<unsigned char> sig, const uint256& aux) const
 {
     if (!IsValid() || sig.size() != SIGNATURE_SIZE) return false;
@@ -136,6 +146,29 @@ DDKey GenerateRandomDDKey() noexcept
     DDKey key;
     key.MakeNewKey();
     return key;
+}
+
+std::string EncodeDDSecret(const DDKey& key)
+{
+    std::vector<unsigned char, secure_allocator<unsigned char>> data{PRIVKEY_BASE58_VERSION};
+    const auto privkey{key.GetPrivKey()};
+    data.insert(data.end(), privkey.begin(), privkey.end());
+    std::string ret{EncodeBase58Check(data)};
+    memory_cleanse(data.data(), data.size());
+    return ret;
+}
+
+std::optional<DDKey> DecodeDDSecret(std::string_view str)
+{
+    std::vector<unsigned char> data;
+    std::optional<DDKey> ret;
+    if (DecodeBase58Check(str, data, 1 + PRIVKEY_SIZE) && data.size() == 1 + PRIVKEY_SIZE && data[0] == PRIVKEY_BASE58_VERSION) {
+        DDKey key;
+        key.Set(std::span{data}.subspan(1));
+        if (key.IsValid()) ret = std::move(key);
+    }
+    if (!data.empty()) memory_cleanse(data.data(), data.size());
+    return ret;
 }
 
 } // namespace doubledummy

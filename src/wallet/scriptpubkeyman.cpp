@@ -823,6 +823,29 @@ bool LegacyDataSPKM::DeleteRecordsWithDB(WalletBatch& batch)
     return batch.EraseRecords(DBKeys::LEGACY_TYPES);
 }
 
+/** Encryption of DoubleDummy private keys (DoubleDummy exercise): the same as for other keys,
+ *  with the hash of the public key as IV. */
+static uint256 DDKeyIV(const doubledummy::DDPubKey& pubkey)
+{
+    return Hash(std::span{pubkey.begin(), pubkey.end()});
+}
+
+static bool EncryptDDKey(const CKeyingMaterial& master_key, const doubledummy::DDKey& key, std::vector<unsigned char>& crypted_secret)
+{
+    const auto privkey{key.GetPrivKey()};
+    const CKeyingMaterial secret{privkey.begin(), privkey.end()};
+    return EncryptSecret(master_key, secret, DDKeyIV(key.GetPubKey()), crypted_secret);
+}
+
+static bool DecryptDDKey(const CKeyingMaterial& master_key, std::span<const unsigned char> crypted_secret, const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key)
+{
+    CKeyingMaterial secret;
+    if (!DecryptSecret(master_key, crypted_secret, DDKeyIV(pubkey), secret)) return false;
+    if (secret.size() != doubledummy::PRIVKEY_SIZE) return false;
+    key.Set(secret);
+    return key.IsValid() && key.GetPubKey() == pubkey;
+}
+
 std::unique_ptr<DescriptorScriptPubKeyMan> DescriptorScriptPubKeyMan::CreateFromImport(WalletStorage& storage, WalletDescriptor& descriptor, int64_t keypool_size, const FlatSigningProvider& provider)
 {
     auto spkm = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(storage, descriptor, keypool_size));
@@ -972,11 +995,11 @@ bool DescriptorScriptPubKeyMan::IsMine(const CScript& script) const
 bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master_key)
 {
     LOCK(cs_desc_man);
-    if (!m_map_keys.empty()) {
+    if (!m_map_keys.empty() || !m_map_dd_keys.empty()) {
         return false;
     }
 
-    bool keyPass = m_map_crypted_keys.empty(); // Always pass when there are no encrypted keys
+    bool keyPass = m_map_crypted_keys.empty() && m_map_crypted_dd_keys.empty(); // Always pass when there are no encrypted keys
     bool keyFail = false;
     for (const auto& mi : m_map_crypted_keys) {
         const CPubKey &pubkey = mi.second.first;
@@ -989,6 +1012,18 @@ bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master
         keyPass = true;
         if (m_decryption_thoroughly_checked)
             break;
+    }
+    // DoubleDummy keys (DoubleDummy exercise)
+    if (!keyFail && (!keyPass || !m_decryption_thoroughly_checked)) {
+        for (const auto& [pubkey, crypted_secret] : m_map_crypted_dd_keys) {
+            doubledummy::DDKey key;
+            if (!DecryptDDKey(master_key, crypted_secret, pubkey, key)) {
+                keyFail = true;
+                break;
+            }
+            keyPass = true;
+            if (m_decryption_thoroughly_checked) break;
+        }
     }
     if (keyPass && keyFail) {
         LogWarning("The wallet is probably corrupted: Some keys decrypt but not all.");
@@ -1004,8 +1039,17 @@ bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master
 bool DescriptorScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch)
 {
     LOCK(cs_desc_man);
-    if (!m_map_crypted_keys.empty()) {
+    if (!m_map_crypted_keys.empty() || !m_map_crypted_dd_keys.empty()) {
         return false;
+    }
+
+    // DoubleDummy keys (DoubleDummy exercise)
+    CryptedDDKeyMap crypted_dd_keys;
+    for (const auto& [pubkey, key] : m_map_dd_keys) {
+        std::vector<unsigned char> crypted_secret;
+        if (!EncryptDDKey(master_key, key, crypted_secret)) return false;
+        if (!batch->WriteCryptedDescriptorDDKey(GetID(), pubkey, crypted_secret)) return false;
+        crypted_dd_keys[pubkey] = std::move(crypted_secret);
     }
 
     CryptedKeyMap crypted_keys;
@@ -1025,10 +1069,12 @@ bool DescriptorScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, Walle
     }
 
     batch->RegisterTxnListener({
-        .on_commit = [this, keys = std::move(crypted_keys)]() mutable {
+        .on_commit = [this, keys = std::move(crypted_keys), dd_keys = std::move(crypted_dd_keys)]() mutable {
             LOCK(cs_desc_man);
             m_map_crypted_keys = std::move(keys);
             m_map_keys.clear();
+            m_map_crypted_dd_keys = std::move(dd_keys);
+            m_map_dd_keys.clear();
         },
         .on_abort = [] {}});
     return true;
@@ -1069,6 +1115,65 @@ std::map<CKeyID, CKey> DescriptorScriptPubKeyMan::GetKeys() const
         return keys;
     }
     return m_map_keys;
+}
+
+DescriptorScriptPubKeyMan::DDKeyMap DescriptorScriptPubKeyMan::GetDDKeys() const
+{
+    AssertLockHeld(cs_desc_man);
+    if (m_storage.HasEncryptionKeys() && !m_storage.IsLocked()) {
+        DDKeyMap keys;
+        for (const auto& [pubkey, crypted_secret] : m_map_crypted_dd_keys) {
+            doubledummy::DDKey key;
+            if (m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
+                    return DecryptDDKey(encryption_key, crypted_secret, pubkey, key);
+                })) {
+                keys.emplace(pubkey, std::move(key));
+            }
+        }
+        return keys;
+    }
+    return m_map_dd_keys;
+}
+
+bool DescriptorScriptPubKeyMan::LoadDDKey(const doubledummy::DDKey& key)
+{
+    LOCK(cs_desc_man);
+    if (!key.IsValid() || !m_map_crypted_dd_keys.empty() || !m_map_crypted_keys.empty()) return false;
+    m_map_dd_keys[key.GetPubKey()] = key;
+    return true;
+}
+
+bool DescriptorScriptPubKeyMan::LoadCryptedDDKey(const doubledummy::DDPubKey& pubkey, const std::vector<unsigned char>& crypted_secret)
+{
+    LOCK(cs_desc_man);
+    if (!m_map_dd_keys.empty() || !m_map_keys.empty()) return false;
+    m_map_crypted_dd_keys[pubkey] = crypted_secret;
+    return true;
+}
+
+bool DescriptorScriptPubKeyMan::AddDDKeyWithDB(WalletBatch& batch, const doubledummy::DDKey& key)
+{
+    AssertLockHeld(cs_desc_man);
+    assert(!m_storage.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS));
+    const doubledummy::DDPubKey pubkey{key.GetPubKey()};
+    if (m_map_dd_keys.contains(pubkey) || m_map_crypted_dd_keys.contains(pubkey)) return true;
+
+    if (m_storage.HasEncryptionKeys()) {
+        if (m_storage.IsLocked()) return false;
+        std::vector<unsigned char> crypted_secret;
+        if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
+                return EncryptDDKey(encryption_key, key, crypted_secret);
+            })) {
+            return false;
+        }
+        if (!batch.WriteCryptedDescriptorDDKey(GetID(), pubkey, crypted_secret)) return false;
+        m_map_crypted_dd_keys[pubkey] = std::move(crypted_secret);
+    } else {
+        const auto privkey{key.GetPrivKey()};
+        if (!batch.WriteDescriptorDDKey(GetID(), pubkey, CPrivKey(privkey.begin(), privkey.end()))) return false;
+        m_map_dd_keys[pubkey] = key;
+    }
+    return true;
 }
 
 bool DescriptorScriptPubKeyMan::HasPrivKey(const CKeyID& keyid) const
@@ -1262,13 +1367,13 @@ bool DescriptorScriptPubKeyMan::CanGetAddresses(bool internal) const
 bool DescriptorScriptPubKeyMan::HavePrivateKeys() const
 {
     LOCK(cs_desc_man);
-    return m_map_keys.size() > 0 || m_map_crypted_keys.size() > 0;
+    return m_map_keys.size() > 0 || m_map_crypted_keys.size() > 0 || m_map_dd_keys.size() > 0 || m_map_crypted_dd_keys.size() > 0;
 }
 
 bool DescriptorScriptPubKeyMan::HaveCryptedKeys() const
 {
     LOCK(cs_desc_man);
-    return !m_map_crypted_keys.empty();
+    return !m_map_crypted_keys.empty() || !m_map_crypted_dd_keys.empty();
 }
 
 unsigned int DescriptorScriptPubKeyMan::GetKeyPoolSize() const
@@ -1338,6 +1443,7 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     if (HavePrivateKeys() && include_private) {
         FlatSigningProvider master_provider;
         master_provider.keys = GetKeys();
+        master_provider.dd_keys = GetDDKeys();
         m_wallet_descriptor.descriptor->ExpandPrivate(index, master_provider, *out_keys);
 
         // Always include musig_secnonces as this descriptor may have a participant private key
@@ -1589,6 +1695,7 @@ bool DescriptorScriptPubKeyMan::GetDescriptorString(std::string& out, const bool
 
     FlatSigningProvider provider;
     provider.keys = GetKeys();
+    provider.dd_keys = GetDDKeys();
 
     if (priv) {
         // For the private version, always return the master key to avoid
@@ -1656,6 +1763,12 @@ void DescriptorScriptPubKeyMan::UpdateWithSigningProvider(WalletBatch& batch, co
         const CKey& key = entry.second;
         if (!AddDescriptorKeyWithDB(batch, key, key.GetPubKey())) {
             throw std::runtime_error(std::string(__func__) + ": writing descriptor private key failed");
+        }
+    }
+    // DoubleDummy private keys (DoubleDummy exercise)
+    for (const auto& [pubkey, key] : signing_provider.dd_keys) {
+        if (!AddDDKeyWithDB(batch, key)) {
+            throw std::runtime_error(std::string(__func__) + ": writing descriptor DoubleDummy private key failed");
         }
     }
 

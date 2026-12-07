@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <span>
 #include <string>
 
@@ -116,6 +117,23 @@ bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider&
     sig.resize(64);
     // Use uint256{} as aux_rnd for now.
     if (!key.SignSchnorr(*hash, sig, merkle_root, {})) return false;
+    if (m_options.sighash_type) sig.push_back(m_options.sighash_type);
+    return true;
+}
+
+bool MutableTransactionSignatureCreator::CreateDDSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const doubledummy::DDPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const
+{
+    if (sigversion != SigVersion::TAPSCRIPT) return false;
+    doubledummy::DDKey key;
+    if (!provider.GetDDKey(pubkey, key)) return false;
+
+    // The signature message is the same as for OP_CHECKSIG in tapscript.
+    std::optional<uint256> hash = ComputeSchnorrSignatureHash(&leaf_hash, sigversion);
+    if (!hash.has_value()) return false;
+
+    sig.resize(doubledummy::SIGNATURE_SIZE);
+    // Use uint256{} as aux_rnd, as for BIP340 signatures.
+    if (!key.Sign(*hash, sig, {})) return false;
     if (m_options.sighash_type) sig.push_back(m_options.sighash_type);
     return true;
 }
@@ -646,6 +664,44 @@ static bool SignTaproot(const SigningProvider& provider, const BaseSignatureCrea
  * unless whichTypeRet is TxoutType::SCRIPTHASH, in which case scriptSigRet is the redemption script.
  * Returns false if scriptPubKey could not be completely satisfied.
  */
+/** Sign a P2MRDD output (DoubleDummy exercise), through one of its "<DD pubkey> OP_CHECKDDSIG" leaves (the one
+ *  with the smallest witness). */
+static bool SignP2MRDD(const SigningProvider& provider, const BaseSignatureCreator& creator, const uint256& merkle_root, SignatureData& sigdata, std::vector<valtype>& result)
+{
+    P2MRDDSpendData spenddata;
+    if (provider.GetP2MRDDSpendData(merkle_root, spenddata)) sigdata.p2mrdd_spenddata.Merge(std::move(spenddata));
+    if (sigdata.p2mrdd_spenddata.merkle_root != merkle_root) return false;
+
+    std::vector<valtype> best;
+    size_t best_size{std::numeric_limits<size_t>::max()};
+    for (const auto& [key, control_blocks] : sigdata.p2mrdd_spenddata.scripts) {
+        const auto& [script, leaf_ver] = key;
+        if (leaf_ver != TAPROOT_LEAF_TAPSCRIPT || control_blocks.empty()) continue;
+        // Supported leaf template: <64-byte DD pubkey> OP_CHECKDDSIG
+        if (script.size() != 1 + doubledummy::PUBKEY_SIZE + 1 || script[0] != doubledummy::PUBKEY_SIZE || script.back() != OP_CHECKDDSIG) continue;
+        const doubledummy::DDPubKey pubkey{std::span{script}.subspan(1, doubledummy::PUBKEY_SIZE)};
+        const uint256 leaf_hash{ComputeTapleafHash(leaf_ver, script)};
+        const auto lookup_key{std::make_pair(pubkey, leaf_hash)};
+        std::vector<unsigned char> sig;
+        if (auto it{sigdata.dd_script_sigs.find(lookup_key)}; it != sigdata.dd_script_sigs.end()) {
+            sig = it->second;
+        } else if (creator.CreateDDSig(provider, sig, pubkey, leaf_hash, SigVersion::TAPSCRIPT)) {
+            sigdata.dd_script_sigs[lookup_key] = sig;
+        } else {
+            continue;
+        }
+        const auto& control{*control_blocks.begin()}; // the shortest one
+        const size_t size{sig.size() + script.size() + control.size()};
+        if (size < best_size) {
+            best = {std::move(sig), script, control};
+            best_size = size;
+        }
+    }
+    if (best.empty()) return false;
+    result = std::move(best);
+    return true;
+}
+
 static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator& creator, const CScript& scriptPubKey,
                      std::vector<valtype>& ret, TxoutType& whichTypeRet, SigVersion sigversion, SignatureData& sigdata)
 {
@@ -660,7 +716,6 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
     case TxoutType::NONSTANDARD:
     case TxoutType::NULL_DATA:
     case TxoutType::WITNESS_UNKNOWN:
-    case TxoutType::WITNESS_V13_P2MRDD: // Signing P2MRDD spends is not supported (yet)
         return false;
     case TxoutType::PUBKEY:
         if (!CreateSig(creator, sigdata, provider, sig, CPubKey(vSolutions[0]), scriptPubKey, sigversion)) return false;
@@ -724,6 +779,9 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
 
     case TxoutType::WITNESS_V1_TAPROOT:
         return SignTaproot(provider, creator, WitnessV1Taproot(XOnlyPubKey{vSolutions[0]}), sigdata, ret);
+
+    case TxoutType::WITNESS_V13_P2MRDD:
+        return SignP2MRDD(provider, creator, uint256{vSolutions[0]}, sigdata, ret);
 
     case TxoutType::ANCHOR:
         return true;
@@ -802,6 +860,12 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
         sigdata.witness = true;
         result.clear();
     } else if (whichType == TxoutType::WITNESS_V1_TAPROOT && !P2SH) {
+        sigdata.witness = true;
+        if (solved) {
+            sigdata.scriptWitness = CScriptWitness{result};
+        }
+        result.clear();
+    } else if (whichType == TxoutType::WITNESS_V13_P2MRDD && !P2SH) {
         sigdata.witness = true;
         if (solved) {
             sigdata.scriptWitness = CScriptWitness{result};
@@ -941,6 +1005,8 @@ void SignatureData::MergeSignatureData(SignatureData sigdata)
         witness_script = sigdata.witness_script;
     }
     signatures.insert(std::make_move_iterator(sigdata.signatures.begin()), std::make_move_iterator(sigdata.signatures.end()));
+    p2mrdd_spenddata.Merge(std::move(sigdata.p2mrdd_spenddata));
+    dd_script_sigs.insert(std::make_move_iterator(sigdata.dd_script_sigs.begin()), std::make_move_iterator(sigdata.dd_script_sigs.end()));
 }
 
 namespace {
@@ -951,6 +1017,7 @@ public:
     DummySignatureChecker() = default;
     bool CheckECDSASignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return sig.size() != 0; }
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
+    bool CheckDDSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
     bool CheckLockTime(const CScriptNum& nLockTime) const override { return true; }
     bool CheckSequence(const CScriptNum& nSequence) const override { return true; }
 };
@@ -1000,6 +1067,12 @@ public:
     bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override
     {
         sig.assign(64, '\000');
+        return true;
+    }
+    bool CreateDDSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const doubledummy::DDPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const override
+    {
+        // The maximum variant includes a hash type byte.
+        sig.assign(doubledummy::SIGNATURE_SIZE + (m_r_len > 32 ? 1 : 0), '\000');
         return true;
     }
 };

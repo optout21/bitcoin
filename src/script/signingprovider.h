@@ -8,6 +8,8 @@
 
 #include <addresstype.h>
 #include <attributes.h>
+#include <doubledummy/key.h>
+#include <doubledummy/pubkey.h>
 #include <key.h>
 #include <pubkey.h>
 #include <script/keyorigin.h>
@@ -54,6 +56,19 @@ struct TaprootSpendData
     std::map<std::pair<std::vector<unsigned char>, int>, std::set<std::vector<unsigned char>, ShortestVectorFirstComparator>> scripts;
     /** Merge other TaprootSpendData (for the same scriptPubKey) into this. */
     void Merge(TaprootSpendData other);
+};
+
+/** Spending data for a P2MRDD output (DoubleDummy exercise): its script tree, like TaprootSpendData,
+ *  but without an internal key. */
+struct P2MRDDSpendData
+{
+    /** The Merkle root of the script tree (the witness program). */
+    uint256 merkle_root;
+    /** Map from (script, leaf_version) to (sets of) P2MRDD control blocks (leaf version and Merkle path,
+     *  without internal key), sorted by size. */
+    std::map<std::pair<std::vector<unsigned char>, int>, std::set<std::vector<unsigned char>, ShortestVectorFirstComparator>> scripts;
+    /** Merge other P2MRDDSpendData (for the same scriptPubKey) into this. */
+    void Merge(P2MRDDSpendData other);
 };
 
 /** Utility class to construct Taproot outputs from internal key and script tree. */
@@ -163,6 +178,20 @@ public:
  */
 std::optional<std::vector<std::tuple<int, std::vector<unsigned char>, int>>> InferTaprootTree(const TaprootSpendData& spenddata, const XOnlyPubKey& output);
 
+/** Compute the P2MRDD spend data for a script tree (DoubleDummy exercise).
+ *
+ * The script tree is the same as for Taproot, so a TaprootBuilder is used to build it. The builder must be
+ * complete, have at least one leaf, and not be finalized yet.
+ */
+P2MRDDSpendData BuildP2MRDDSpendData(TaprootBuilder builder);
+
+/** Given a P2MRDDSpendData, reconstruct its script tree (like InferTaprootTree()).
+ *
+ * Returns std::nullopt if the spend data is incomplete or inconsistent, otherwise a vector of
+ * (depth, script, leaf_ver) tuples, corresponding to a depth-first traversal of the script tree.
+ */
+std::optional<std::vector<std::tuple<int, std::vector<unsigned char>, int>>> InferP2MRDDTree(const P2MRDDSpendData& spenddata);
+
 /** An interface to be implemented by keystores that support signing. */
 class SigningProvider
 {
@@ -176,6 +205,10 @@ public:
     virtual bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const { return false; }
     virtual bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const { return false; }
     virtual bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const { return false; }
+    /** P2MRDD spend data, by Merkle root (DoubleDummy exercise). */
+    virtual bool GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const { return false; }
+    /** DoubleDummy private keys, by public key (DoubleDummy exercise). */
+    virtual bool GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const { return false; }
     virtual std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const { return {}; }
     virtual std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const {return {}; }
     virtual void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const {}
@@ -224,6 +257,8 @@ public:
     bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const override;
+    bool GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
     void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
@@ -240,6 +275,8 @@ struct FlatSigningProvider final : public SigningProvider
     std::map<XOnlyPubKey, TaprootBuilder> tr_trees; /** Map from output key to Taproot tree (which can then make the TaprootSpendData */
     std::map<CPubKey, std::vector<CPubKey>> aggregate_pubkeys; /** MuSig2 aggregate pubkeys */
     std::map<uint256, MuSig2SecNonce>* musig2_secnonces{nullptr};
+    std::map<uint256, P2MRDDSpendData> p2mrdd_spenddata; /** Map from Merkle root to P2MRDD spend data (DoubleDummy exercise) */
+    std::map<doubledummy::DDPubKey, doubledummy::DDKey> dd_keys; /** DoubleDummy private keys (DoubleDummy exercise) */
 
     bool GetCScript(const CScriptID& scriptid, CScript& script) const override;
     bool GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const override;
@@ -248,6 +285,8 @@ struct FlatSigningProvider final : public SigningProvider
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const override;
+    bool GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
     void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
@@ -343,6 +382,8 @@ public:
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const override;
+    bool GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const override;
 };
 
 #endif // BITCOIN_SCRIPT_SIGNINGPROVIDER_H

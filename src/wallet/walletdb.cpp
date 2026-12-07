@@ -61,6 +61,8 @@ const std::string WALLETDESCRIPTORCACHE{"walletdescriptorcache"};
 const std::string WALLETDESCRIPTORLHCACHE{"walletdescriptorlhcache"};
 const std::string WALLETDESCRIPTORCKEY{"walletdescriptorckey"};
 const std::string WALLETDESCRIPTORKEY{"walletdescriptorkey"};
+const std::string WALLETDESCRIPTORDDCKEY{"walletdescriptorddckey"};
+const std::string WALLETDESCRIPTORDDKEY{"walletdescriptorddkey"};
 const std::string WATCHMETA{"watchmeta"};
 const std::string WATCHS{"watchs"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
@@ -232,6 +234,30 @@ bool WalletBatch::WriteDescriptorKey(const uint256& desc_id, const CPubKey& pubk
     const auto keypair_hash = Hash(pubkey, privkey);
 
     return WriteIC(std::make_pair(DBKeys::WALLETDESCRIPTORKEY, std::make_pair(desc_id, pubkey)), std::make_pair(privkey, keypair_hash), false);
+}
+
+bool WalletBatch::WriteDescriptorDDKey(const uint256& desc_id, const doubledummy::DDPubKey& pubkey, const CPrivKey& privkey)
+{
+    const std::vector<unsigned char> pubkey_bytes(pubkey.begin(), pubkey.end());
+    // hash pubkey/privkey to detect corruption when loading
+    const auto keypair_hash = Hash(pubkey_bytes, privkey);
+    return WriteIC(std::make_pair(DBKeys::WALLETDESCRIPTORDDKEY, std::make_pair(desc_id, pubkey_bytes)), std::make_pair(privkey, keypair_hash), false);
+}
+
+bool WalletBatch::WriteCryptedDescriptorDDKey(const uint256& desc_id, const doubledummy::DDPubKey& pubkey, const std::vector<unsigned char>& secret)
+{
+    const auto descriptor_key{std::make_pair(desc_id, std::vector<unsigned char>(pubkey.begin(), pubkey.end()))};
+    const auto plaintext_key{std::make_pair(DBKeys::WALLETDESCRIPTORDDKEY, descriptor_key)};
+    const auto encrypted_key{std::make_pair(DBKeys::WALLETDESCRIPTORDDCKEY, descriptor_key)};
+
+    // Keep the write and erase atomic even when the caller has not started a transaction
+    const bool own_txn{!HasActiveTxn()};
+    if (own_txn && !TxnBegin()) return false;
+    if (!WriteIC(encrypted_key, secret, /*fOverwrite=*/false) || !EraseIC(plaintext_key) || (own_txn && !TxnCommit())) {
+        if (own_txn) TxnAbort();
+        return false;
+    }
+    return true;
 }
 
 bool WalletBatch::WriteCryptedDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const std::vector<unsigned char>& secret)
@@ -926,6 +952,65 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
             strErr = e.what();
             return DBErrors::CORRUPT;
         }
+
+        // Load DoubleDummy keys (DoubleDummy exercise), unencrypted and encrypted
+        auto* desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(pwallet->GetScriptPubKeyMan(id))};
+        assert(desc_spkm);
+        const auto read_dd_pubkey{[&id](DataStream& key, doubledummy::DDPubKey& pubkey) {
+            uint256 desc_id;
+            std::vector<unsigned char> pubkey_bytes;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> pubkey_bytes;
+            if (pubkey_bytes.size() != doubledummy::PUBKEY_SIZE) return false;
+            pubkey = doubledummy::DDPubKey{pubkey_bytes};
+            return pubkey.IsFullyValid();
+        }};
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORDDKEY, id);
+        LoadResult ddkey_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORDDKEY, prefix,
+            [&] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            doubledummy::DDPubKey pubkey;
+            if (!read_dd_pubkey(key, pubkey)) {
+                err = "Error reading wallet database: descriptor DoubleDummy key public key corrupt";
+                return DBErrors::CORRUPT;
+            }
+            CPrivKey privkey;
+            uint256 hash;
+            value >> privkey;
+            value >> hash;
+            if (Hash(std::vector<unsigned char>(pubkey.begin(), pubkey.end()), privkey) != hash || privkey.size() != doubledummy::PRIVKEY_SIZE) {
+                err = "Error reading wallet database: descriptor DoubleDummy key corrupt";
+                return DBErrors::CORRUPT;
+            }
+            doubledummy::DDKey ddkey;
+            ddkey.Set(privkey);
+            if (!ddkey.IsValid() || ddkey.GetPubKey() != pubkey || !desc_spkm->LoadDDKey(ddkey)) {
+                err = "Error reading wallet database: descriptor DoubleDummy key corrupt";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, ddkey_res.m_result);
+        num_keys += ddkey_res.m_records;
+
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORDDCKEY, id);
+        LoadResult ddckey_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORDDCKEY, prefix,
+            [&] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            doubledummy::DDPubKey pubkey;
+            if (!read_dd_pubkey(key, pubkey)) {
+                err = "Error reading wallet database: descriptor encrypted DoubleDummy key public key corrupt";
+                return DBErrors::CORRUPT;
+            }
+            std::vector<unsigned char> crypted_secret;
+            value >> crypted_secret;
+            if (!desc_spkm->LoadCryptedDDKey(pubkey, crypted_secret)) {
+                err = "Error reading wallet database: descriptor encrypted DoubleDummy key corrupt";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, ddckey_res.m_result);
+        num_ckeys += ddckey_res.m_records;
 
         return result;
     });

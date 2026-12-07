@@ -149,9 +149,11 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
         desc_prefix = "tr(" + xpub + "/86h";
         break;
     }
-    case OutputType::UNKNOWN: {
+    case OutputType::UNKNOWN:
+    case OutputType::P2MRDD: {
         // We should never have a DescriptorScriptPubKeyMan for an UNKNOWN OutputType,
-        // so if we get to this point something is wrong
+        // so if we get to this point something is wrong.
+        // P2MRDD (DoubleDummy exercise) uses stand-alone keys, not HD descriptors.
         AssertUnreachable();
     }
     } // no default case, so the compiler can warn about missing cases

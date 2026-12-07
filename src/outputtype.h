@@ -21,6 +21,9 @@ enum class OutputType {
     BECH32,
     BECH32M,
     UNKNOWN,
+    //! P2MRDD (DoubleDummy exercise). Not in OUTPUT_TYPES, as it is only available on some chains,
+    //! and addresses use stand-alone keys instead of active descriptors.
+    P2MRDD,
 };
 
 inline constexpr auto OUTPUT_TYPES = std::array{

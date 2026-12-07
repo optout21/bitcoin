@@ -283,6 +283,12 @@ private:
     KeyMap m_map_keys GUARDED_BY(cs_desc_man);
     CryptedKeyMap m_map_crypted_keys GUARDED_BY(cs_desc_man);
 
+    //! DoubleDummy private keys (DoubleDummy exercise), unencrypted, and encrypted (by public key).
+    using DDKeyMap = std::map<doubledummy::DDPubKey, doubledummy::DDKey>;
+    using CryptedDDKeyMap = std::map<doubledummy::DDPubKey, std::vector<unsigned char>>;
+    DDKeyMap m_map_dd_keys GUARDED_BY(cs_desc_man);
+    CryptedDDKeyMap m_map_crypted_dd_keys GUARDED_BY(cs_desc_man);
+
     //! keeps track of whether Unlock has run a thorough check before
     bool m_decryption_thoroughly_checked = false;
 
@@ -307,6 +313,11 @@ private:
     bool AddDescriptorKeyWithDB(WalletBatch& batch, const CKey& key, const CPubKey &pubkey) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
     KeyMap GetKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+
+    //! Add a DoubleDummy private key, and write it to the database (encrypted, if the wallet is encrypted).
+    bool AddDDKeyWithDB(WalletBatch& batch, const doubledummy::DDKey& key) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    //! Get the DoubleDummy private keys (decrypted, if the wallet is encrypted and unlocked).
+    DDKeyMap GetDDKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
     // Cached FlatSigningProviders to avoid regenerating them each time they are needed.
     mutable std::map<int32_t, FlatSigningProvider> m_map_signing_providers;
@@ -352,6 +363,10 @@ public:
 
     bool CheckDecryptionKey(const CKeyingMaterial& master_key) override;
     bool Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch) override;
+
+    //! Load an unencrypted / encrypted DoubleDummy private key from the database (DoubleDummy exercise).
+    bool LoadDDKey(const doubledummy::DDKey& key);
+    bool LoadCryptedDDKey(const doubledummy::DDPubKey& pubkey, const std::vector<unsigned char>& crypted_secret);
 
     util::Result<CTxDestination> GetReservedDestination(OutputType type, bool internal, int64_t& index) override;
     void ReturnDestination(int64_t index, bool internal, const CTxDestination& addr) override;

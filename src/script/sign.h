@@ -47,6 +47,8 @@ public:
     virtual std::vector<uint8_t> CreateMuSig2Nonce(const SigningProvider& provider, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, SigVersion sigversion, const SignatureData& sigdata) const =0;
     virtual bool CreateMuSig2PartialSig(const SigningProvider& provider, uint256& partial_sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const =0;
     virtual bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const =0;
+    /** Create a DoubleDummy signature for OP_CHECKDDSIG in a tapscript leaf (DoubleDummy exercise). */
+    virtual bool CreateDDSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const doubledummy::DDPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const { return false; }
 };
 
 /** A signature creator for transactions. */
@@ -70,6 +72,7 @@ public:
     std::vector<uint8_t> CreateMuSig2Nonce(const SigningProvider& provider, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, SigVersion sigversion, const SignatureData& sigdata) const override;
     bool CreateMuSig2PartialSig(const SigningProvider& provider, uint256& partial_sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override;
     bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override;
+    bool CreateDDSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const doubledummy::DDPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const override;
 };
 
 /** A signature checker that accepts all signatures */
@@ -113,6 +116,10 @@ struct SignatureData {
     std::map<std::pair<CPubKey, uint256>, std::map<CPubKey, std::vector<uint8_t>>> musig2_pubnonces;
     //! Mapping from pair of MuSig2 aggregate pubkey, and tapleaf hash to map of MuSig2 participant pubkeys to MuSig2 partial signature
     std::map<std::pair<CPubKey, uint256>, std::map<CPubKey, uint256>> musig2_partial_sigs;
+    //! P2MRDD spending data (DoubleDummy exercise).
+    P2MRDDSpendData p2mrdd_spenddata;
+    //! DoubleDummy signatures, indexed by DoubleDummy public key and leaf hash (DoubleDummy exercise).
+    std::map<std::pair<doubledummy::DDPubKey, uint256>, std::vector<unsigned char>> dd_script_sigs;
 
     SignatureData() = default;
     explicit SignatureData(const CScript& script) : scriptSig(script) {}

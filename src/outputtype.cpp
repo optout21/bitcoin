@@ -19,6 +19,7 @@ static const std::string OUTPUT_TYPE_STRING_P2SH_SEGWIT = "p2sh-segwit";
 static const std::string OUTPUT_TYPE_STRING_BECH32 = "bech32";
 static const std::string OUTPUT_TYPE_STRING_BECH32M = "bech32m";
 static const std::string OUTPUT_TYPE_STRING_UNKNOWN = "unknown";
+static const std::string OUTPUT_TYPE_STRING_P2MRDD = "p2mrdd";
 
 std::optional<OutputType> ParseOutputType(std::string_view type)
 {
@@ -30,6 +31,8 @@ std::optional<OutputType> ParseOutputType(std::string_view type)
         return OutputType::BECH32;
     } else if (type == OUTPUT_TYPE_STRING_BECH32M) {
         return OutputType::BECH32M;
+    } else if (type == OUTPUT_TYPE_STRING_P2MRDD) {
+        return OutputType::P2MRDD;
     }
     return std::nullopt;
 }
@@ -42,6 +45,7 @@ const std::string& FormatOutputType(OutputType type)
     case OutputType::BECH32: return OUTPUT_TYPE_STRING_BECH32;
     case OutputType::BECH32M: return OUTPUT_TYPE_STRING_BECH32M;
     case OutputType::UNKNOWN: return OUTPUT_TYPE_STRING_UNKNOWN;
+    case OutputType::P2MRDD: return OUTPUT_TYPE_STRING_P2MRDD;
     } // no default case, so the compiler can warn about missing cases
     AssertUnreachable();
 }
@@ -72,7 +76,8 @@ CTxDestination AddAndGetDestinationForScript(FlatSigningProvider& keystore, cons
         }
     }
     case OutputType::BECH32M:
-    case OutputType::UNKNOWN: {} // This function should not be used for BECH32M or UNKNOWN, so let it assert
+    case OutputType::UNKNOWN:
+    case OutputType::P2MRDD: {} // This function should not be used for BECH32M, UNKNOWN, or P2MRDD, so let it assert
     } // no default case, so the compiler can warn about missing cases
     AssertUnreachable();
 }
@@ -89,6 +94,9 @@ std::optional<OutputType> OutputTypeFromDestination(const CTxDestination& dest) 
     if (std::holds_alternative<WitnessV1Taproot>(dest) ||
         std::holds_alternative<WitnessUnknown>(dest)) {
         return OutputType::BECH32M;
+    }
+    if (std::holds_alternative<WitnessV13P2MRDD>(dest)) {
+        return OutputType::P2MRDD;
     }
     return std::nullopt;
 }

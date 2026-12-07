@@ -37,6 +37,8 @@
 #include <pubkey.h>
 #include <random.h>
 #include <script/descriptor.h>
+#include <deploymentstatus.h>
+#include <doubledummy/key.h>
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <script/sign.h>
@@ -2380,9 +2382,51 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     return res;
 }
 
+bool IsP2MRDDAvailable()
+{
+    return DeploymentEnabled(Params().GetConsensus(), Consensus::DEPLOYMENT_CHECKDDSIG);
+}
+
+util::Result<CTxDestination> CWallet::CreateP2MRDDDestination(const std::string& label, bool internal)
+{
+    AssertLockHeld(cs_wallet);
+    if (!IsP2MRDDAvailable()) {
+        return util::Error{_("Error: P2MRDD addresses are not available on this chain.")};
+    }
+    if (!IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
+        return util::Error{_("Error: P2MRDD addresses can only be created in descriptor wallets with private keys.")};
+    }
+    if (IsLocked()) {
+        return util::Error{_("Error: Please enter the wallet passphrase with walletpassphrase first.")};
+    }
+
+    // A new random (stand-alone) key, in a new, non-ranged descriptor
+    const doubledummy::DDKey key{doubledummy::GenerateRandomDDKey()};
+    FlatSigningProvider keys;
+    std::string error;
+    auto descs{Parse("mrdd(ddpk(" + doubledummy::EncodeDDSecret(key) + "))", keys, error, /*require_checksum=*/false)};
+    if (descs.size() != 1) return util::Error{Untranslated(strprintf("Error: Could not create P2MRDD descriptor: %s", error))};
+    WalletDescriptor w_desc(std::move(descs.at(0)), GetTime(), /*range_start=*/0, /*range_end=*/0, /*next_index=*/0);
+    auto spk_man{AddWalletDescriptor(w_desc, keys, label, internal)};
+    if (!spk_man) return util::Error{util::ErrorString(spk_man)};
+
+    const auto scripts{spk_man->get().GetScriptPubKeys()};
+    CTxDestination dest;
+    if (scripts.size() != 1 || !ExtractDestination(*scripts.begin(), dest)) {
+        return util::Error{_("Error: Could not create P2MRDD address.")};
+    }
+    WalletLogPrintf("Created new P2MRDD %s address %s", internal ? "change" : "receiving", EncodeDestination(dest));
+    return dest;
+}
+
 util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, const std::string& label)
 {
     LOCK(cs_wallet);
+    if (type == OutputType::P2MRDD) {
+        // P2MRDD (DoubleDummy exercise): a new key and descriptor for every address (the address is also added
+        // to the address book)
+        return CreateP2MRDDDestination(label, /*internal=*/false);
+    }
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -2462,6 +2506,20 @@ std::set<std::string> CWallet::ListAddrBookLabels(const std::optional<AddressPur
 
 util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool internal)
 {
+    if (type == OutputType::P2MRDD) {
+        // P2MRDD (DoubleDummy exercise): a new key and descriptor for every address, which is not returned to a
+        // key pool (so there is nothing to keep or return).
+        if (!IsValidDestination(address)) {
+            // Creating the address adds a descriptor to the wallet (as getting a reserved destination from a
+            // ScriptPubKeyMan also modifies the wallet), so a non-const wallet is needed.
+            CWallet& wallet{const_cast<CWallet&>(*pwallet)};
+            LOCK(wallet.cs_wallet);
+            auto op_address{wallet.CreateP2MRDDDestination(/*label=*/"", internal)};
+            if (!op_address) return op_address;
+            address = *op_address;
+        }
+        return address;
+    }
     m_spk_man = pwallet->GetScriptPubKeyMan(type, internal);
     if (!m_spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -2719,6 +2777,10 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
             error = strprintf(_("Unknown address type '%s'"), args.GetArg("-addresstype", ""));
             return false;
         }
+        if (parsed == OutputType::P2MRDD && !IsP2MRDDAvailable()) {
+            error = _("P2MRDD addresses are not available on this chain");
+            return false;
+        }
         wallet->m_default_address_type = parsed.value();
     }
 
@@ -2726,6 +2788,10 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
         std::optional<OutputType> parsed = ParseOutputType(args.GetArg("-changetype", ""));
         if (!parsed) {
             error = strprintf(_("Unknown change type '%s'"), args.GetArg("-changetype", ""));
+            return false;
+        }
+        if (parsed == OutputType::P2MRDD && !IsP2MRDDAvailable()) {
+            error = _("P2MRDD addresses are not available on this chain");
             return false;
         }
         wallet->m_default_change_type = parsed.value();

@@ -9,6 +9,8 @@
 #include <consensus/consensus.h>
 #include <crypto/hex_base.h>
 #include <crypto/sha256.h>
+#include <doubledummy/key.h>
+#include <doubledummy/pubkey.h>
 #include <hash.h>
 #include <key.h>
 #include <key_io.h>
@@ -1088,7 +1090,7 @@ public:
     }
 
     // NOLINTNEXTLINE(misc-no-recursion)
-    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const final
+    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
     {
         for (const auto& p : m_pubkey_args) {
             p->GetPrivKey(pos, provider, out);
@@ -1643,6 +1645,165 @@ public:
     }
 };
 
+/** A parsed ddpk(DDKEY) descriptor (DoubleDummy exercise): a leaf script "<DD pubkey> OP_CHECKDDSIG" of mrdd().
+ *
+ * DoubleDummy keys are not secp256k1 keys, so they don't use PubkeyProvider: the public key is stored here, and the
+ * private key (if known) is in the signing provider. Keys are stand-alone (not derived, not ranged). */
+class DDPKDescriptor final : public DescriptorImpl
+{
+    const doubledummy::DDPubKey m_pubkey;
+
+    std::string PubKeyString() const { return "ddpk(" + HexStr(std::span{m_pubkey.begin(), m_pubkey.end()}) + ")"; }
+
+protected:
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>&, std::span<const CScript>, FlatSigningProvider&) const override
+    {
+        return Vector(CScript() << ToByteVector(m_pubkey) << OP_CHECKDDSIG);
+    }
+
+public:
+    explicit DDPKDescriptor(const doubledummy::DDPubKey& pubkey) : DescriptorImpl({}, "ddpk"), m_pubkey(pubkey) {}
+
+    bool ToStringHelper(const SigningProvider* arg, std::string& out, const StringType type, const DescriptorCache* cache = nullptr) const override
+    {
+        if (type == StringType::PRIVATE) {
+            doubledummy::DDKey key;
+            if (arg && arg->GetDDKey(m_pubkey, key)) {
+                out = "ddpk(" + doubledummy::EncodeDDSecret(key) + ")";
+                return true;
+            }
+            out = PubKeyString();
+            return false;
+        }
+        out = PubKeyString();
+        return true;
+    }
+
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        doubledummy::DDKey key;
+        return arg.GetDDKey(m_pubkey, key);
+    }
+
+    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
+    {
+        doubledummy::DDKey key;
+        if (provider.GetDDKey(m_pubkey, key)) out.dd_keys.emplace(m_pubkey, std::move(key));
+    }
+
+    bool IsSingleType() const final { return true; }
+    std::optional<int64_t> ScriptSize() const override { return 1 + doubledummy::PUBKEY_SIZE + 1; }
+    std::optional<int64_t> MaxSatSize(bool use_max_sig) const override
+    {
+        // The signature (with the hash type for the maximum), with its size.
+        return 1 + doubledummy::SIGNATURE_SIZE + (use_max_sig ? 1 : 0);
+    }
+    std::optional<int64_t> MaxSatisfactionElems() const override { return 1; }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        return std::make_unique<DDPKDescriptor>(m_pubkey);
+    }
+};
+
+/** A parsed mrdd(TREE) descriptor (DoubleDummy exercise): a P2MRDD output, with a script tree as in tr(),
+ *  but without an internal key. Only ddpk() leaves are supported. */
+class MRDDDescriptor final : public DescriptorImpl
+{
+    std::vector<int> m_depths;
+
+protected:
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>&, std::span<const CScript> scripts, FlatSigningProvider& out) const override
+    {
+        TaprootBuilder builder;
+        assert(m_depths.size() == scripts.size());
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            builder.Add(m_depths[pos], scripts[pos], TAPROOT_LEAF_TAPSCRIPT);
+        }
+        if (!builder.IsComplete() || !builder.HasScripts()) return {};
+        P2MRDDSpendData spenddata{BuildP2MRDDSpendData(std::move(builder))};
+        const uint256 merkle_root{spenddata.merkle_root};
+        out.p2mrdd_spenddata[merkle_root].Merge(std::move(spenddata));
+        return Vector(GetScriptForDestination(WitnessV13P2MRDD{merkle_root}));
+    }
+
+    // Same as for tr()
+    bool ToStringSubScriptHelper(const SigningProvider* arg, std::string& ret, const StringType type, const DescriptorCache* cache = nullptr) const override
+    {
+        std::vector<bool> path;
+        bool is_private{type == StringType::PRIVATE};
+        bool any_success{!is_private};
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            if (pos) ret += ',';
+            while ((int)path.size() <= m_depths[pos]) {
+                if (path.size()) ret += '{';
+                path.push_back(false);
+            }
+            std::string tmp;
+            bool subscript_res{m_subdescriptor_args[pos]->ToStringHelper(arg, tmp, type, cache)};
+            if (!is_private && !subscript_res) return false;
+            any_success = any_success || subscript_res;
+            ret += tmp;
+            while (!path.empty() && path.back()) {
+                if (path.size() > 1) ret += '}';
+                path.pop_back();
+            }
+            if (!path.empty()) path.back() = true;
+        }
+        return any_success;
+    }
+
+public:
+    MRDDDescriptor(std::vector<std::unique_ptr<DescriptorImpl>> descs, std::vector<int> depths) :
+        DescriptorImpl({}, std::move(descs), "mrdd"), m_depths(std::move(depths))
+    {
+        assert(!m_subdescriptor_args.empty());
+        assert(m_subdescriptor_args.size() == m_depths.size());
+    }
+
+    std::optional<OutputType> GetOutputType() const override { return OutputType::P2MRDD; }
+    bool IsSingleType() const final { return true; }
+
+    std::optional<int64_t> ScriptSize() const override { return 1 + 1 + 32; }
+
+    std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override
+    {
+        // The maximum over the leaves of: the leaf's satisfaction, the leaf script, and the control block
+        // (each with its size). These are witness bytes, so the weight is the size.
+        int64_t max_weight{0};
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            const auto sat_size{m_subdescriptor_args[pos]->MaxSatSize(use_max_sig)};
+            const auto script_size{m_subdescriptor_args[pos]->ScriptSize()};
+            if (!sat_size || !script_size) return {};
+            const int64_t control_size{static_cast<int64_t>(P2MRDD_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * m_depths[pos])};
+            const int64_t weight{*sat_size + static_cast<int64_t>(GetSizeOfCompactSize(*script_size)) + *script_size +
+                                 static_cast<int64_t>(GetSizeOfCompactSize(control_size)) + control_size};
+            max_weight = std::max(max_weight, weight);
+        }
+        return max_weight;
+    }
+
+    std::optional<int64_t> MaxSatisfactionElems() const override
+    {
+        std::optional<int64_t> max_elems;
+        for (const auto& sub : m_subdescriptor_args) {
+            const auto elems{sub->MaxSatisfactionElems()};
+            if (!elems) return {};
+            // The leaf's satisfaction, the leaf script, and the control block.
+            max_elems = std::max(max_elems.value_or(0), *elems + 2);
+        }
+        return max_elems;
+    }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        std::vector<std::unique_ptr<DescriptorImpl>> subdescs;
+        subdescs.reserve(m_subdescriptor_args.size());
+        std::transform(m_subdescriptor_args.begin(), m_subdescriptor_args.end(), std::back_inserter(subdescs), [](const std::unique_ptr<DescriptorImpl>& d) { return d->Clone(); });
+        return std::make_unique<MRDDDescriptor>(std::move(subdescs), m_depths);
+    }
+};
+
 /* We instantiate Miniscript here with a simple integer as key type.
  * The value of these key integers are an index in the
  * DescriptorImpl::m_pubkey_args vector.
@@ -1878,6 +2039,7 @@ enum class ParseScriptContext {
     P2WSH,   //!< Inside wsh() (script becomes v0 witness script)
     P2TR,    //!< Inside tr() (either internal key, or BIP342 script leaf)
     MUSIG,   //!< Inside musig() (implies P2TR, cannot have nested musig())
+    P2MRDD,  //!< Inside mrdd() (script leaf; DoubleDummy exercise)
 };
 
 /**
@@ -2402,9 +2564,82 @@ struct KeyParser {
 std::vector<std::unique_ptr<DescriptorImpl>> ParseScript(uint32_t& key_exp_index, std::span<const char>& sp, ParseScriptContext ctx, FlatSigningProvider& out, std::string& error)
 {
     using namespace script;
-    Assume(ctx == ParseScriptContext::TOP || ctx == ParseScriptContext::P2SH || ctx == ParseScriptContext::P2WSH || ctx == ParseScriptContext::P2TR);
+    Assume(ctx == ParseScriptContext::TOP || ctx == ParseScriptContext::P2SH || ctx == ParseScriptContext::P2WSH || ctx == ParseScriptContext::P2TR || ctx == ParseScriptContext::P2MRDD);
     std::vector<std::unique_ptr<DescriptorImpl>> ret;
     auto expr = Expr(sp);
+    // Leaves of mrdd() (DoubleDummy exercise): only ddpk() is supported.
+    if (ctx == ParseScriptContext::P2MRDD) {
+        if (!Func("ddpk", expr)) {
+            error = "mrdd(): only ddpk() leaves are supported";
+            return {};
+        }
+        const std::string key_str(expr.begin(), expr.end());
+        if (key_str.size() == 2 * doubledummy::PUBKEY_SIZE && IsHex(key_str)) {
+            const doubledummy::DDPubKey pubkey{ParseHex(key_str)};
+            if (!pubkey.IsFullyValid()) {
+                error = "ddpk(): invalid DoubleDummy public key";
+                return {};
+            }
+            ret.emplace_back(std::make_unique<DDPKDescriptor>(pubkey));
+            return ret;
+        }
+        if (auto key{doubledummy::DecodeDDSecret(key_str)}) {
+            const doubledummy::DDPubKey pubkey{key->GetPubKey()};
+            out.dd_keys.emplace(pubkey, std::move(*key));
+            ret.emplace_back(std::make_unique<DDPKDescriptor>(pubkey));
+            return ret;
+        }
+        error = strprintf("ddpk(): '%s' is not a valid DoubleDummy key (128 hex characters for a public key, or a Base58Check encoded private key)", key_str);
+        return {};
+    }
+    if (Func("ddpk", expr)) {
+        error = "Can only have ddpk() in mrdd()";
+        return {};
+    }
+    if (ctx == ParseScriptContext::TOP && Func("mrdd", expr)) {
+        std::vector<std::unique_ptr<DescriptorImpl>> subscripts; //!< leaf script subexpressions
+        std::vector<int> depths; //!< depth in the tree of each subexpression (same length subscripts)
+        // Parse the script tree, as in tr() (see there).
+        std::vector<bool> branches;
+        do {
+            while (Const("{", expr)) {
+                branches.push_back(false);
+                if (branches.size() > TAPROOT_CONTROL_MAX_NODE_COUNT) {
+                    error = strprintf("mrdd() supports at most %i nesting levels", TAPROOT_CONTROL_MAX_NODE_COUNT);
+                    return {};
+                }
+            }
+            auto sarg = Expr(expr);
+            auto leaf{ParseScript(key_exp_index, sarg, ParseScriptContext::P2MRDD, out, error)};
+            if (leaf.size() != 1) return {};
+            subscripts.emplace_back(std::move(leaf.at(0)));
+            depths.push_back(branches.size());
+            while (branches.size() && branches.back()) {
+                if (!Const("}", expr)) {
+                    error = "mrdd(): expected '}' after script expression";
+                    return {};
+                }
+                branches.pop_back();
+            }
+            if (branches.size() && !branches.back()) {
+                if (!Const(",", expr)) {
+                    error = "mrdd(): expected ',' after script expression";
+                    return {};
+                }
+                branches.back() = true;
+            }
+        } while (branches.size());
+        if (expr.size()) {
+            error = "mrdd(): expected ')' after script expression";
+            return {};
+        }
+        assert(TaprootBuilder::ValidDepths(depths));
+        ret.emplace_back(std::make_unique<MRDDDescriptor>(std::move(subscripts), std::move(depths)));
+        return ret;
+    } else if (Func("mrdd", expr)) {
+        error = "Can only have mrdd at top level";
+        return {};
+    }
     if (Func("pk", expr)) {
         auto pubkeys = ParsePubkey(key_exp_index, expr, ctx, out, error);
         if (pubkeys.empty()) {
@@ -2948,6 +3183,29 @@ std::unique_ptr<DescriptorImpl> InferScript(const CScript& script, ParseScriptCo
             auto key = InferXOnlyPubkey(pubkey, provider);
             if (key) {
                 return std::make_unique<RawTRDescriptor>(std::move(key));
+            }
+        }
+    }
+
+    // P2MRDD (DoubleDummy exercise): infer mrdd() if the script tree is known, and all leaves are ddpk() scripts.
+    // (Otherwise, an addr() descriptor is inferred below.)
+    if (txntype == TxoutType::WITNESS_V13_P2MRDD && ctx == ParseScriptContext::TOP) {
+        const uint256 merkle_root{data[0]};
+        P2MRDDSpendData spenddata;
+        if (provider.GetP2MRDDSpendData(merkle_root, spenddata) && spenddata.merkle_root == merkle_root) {
+            if (const auto tree{InferP2MRDDTree(spenddata)}) {
+                std::vector<std::unique_ptr<DescriptorImpl>> subscripts;
+                std::vector<int> depths;
+                for (const auto& [depth, leaf_script, leaf_ver] : *tree) {
+                    if (leaf_ver != TAPROOT_LEAF_TAPSCRIPT || leaf_script.size() != 1 + doubledummy::PUBKEY_SIZE + 1 ||
+                        leaf_script[0] != doubledummy::PUBKEY_SIZE || leaf_script.back() != OP_CHECKDDSIG) {
+                        subscripts.clear();
+                        break;
+                    }
+                    subscripts.push_back(std::make_unique<DDPKDescriptor>(doubledummy::DDPubKey{std::span{leaf_script}.subspan(1, doubledummy::PUBKEY_SIZE)}));
+                    depths.push_back(depth);
+                }
+                if (!subscripts.empty()) return std::make_unique<MRDDDescriptor>(std::move(subscripts), std::move(depths));
             }
         }
     }

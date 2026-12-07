@@ -58,6 +58,15 @@ bool HidingSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tap
 {
     return m_provider->GetTaprootBuilder(output_key, builder);
 }
+bool HidingSigningProvider::GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const
+{
+    return m_provider->GetP2MRDDSpendData(merkle_root, spenddata);
+}
+bool HidingSigningProvider::GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const
+{
+    if (m_hide_secret) return false;
+    return m_provider->GetDDKey(pubkey, key);
+}
 std::vector<CPubKey> HidingSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
 {
     if (m_hide_origin) return {};
@@ -99,6 +108,16 @@ bool FlatSigningProvider::HaveKey(const CKeyID &keyid) const
     return LookupHelper(keys, keyid, key);
 }
 bool FlatSigningProvider::GetKey(const CKeyID& keyid, CKey& key) const { return LookupHelper(keys, keyid, key); }
+bool FlatSigningProvider::GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const
+{
+    return LookupHelper(p2mrdd_spenddata, merkle_root, spenddata);
+}
+
+bool FlatSigningProvider::GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const
+{
+    return LookupHelper(dd_keys, pubkey, key);
+}
+
 bool FlatSigningProvider::GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const
 {
     TaprootBuilder builder;
@@ -155,6 +174,8 @@ FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
     origins.merge(b.origins);
     tr_trees.merge(b.tr_trees);
     aggregate_pubkeys.merge(b.aggregate_pubkeys);
+    for (auto& [root, spenddata] : b.p2mrdd_spenddata) p2mrdd_spenddata[root].Merge(std::move(spenddata));
+    dd_keys.merge(b.dd_keys);
     // We shouldn't be merging 2 different sessions, just overwrite with b's sessions.
     if (!musig2_secnonces) musig2_secnonces = b.musig2_secnonces;
     return *this;
@@ -325,6 +346,22 @@ bool MultiSigningProvider::GetKey(const CKeyID& keyid, CKey& key) const
 {
     for (const auto& provider: m_providers) {
         if (provider->GetKey(keyid, key)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetP2MRDDSpendData(const uint256& merkle_root, P2MRDDSpendData& spenddata) const
+{
+    for (const auto& provider: m_providers) {
+        if (provider->GetP2MRDDSpendData(merkle_root, spenddata)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetDDKey(const doubledummy::DDPubKey& pubkey, doubledummy::DDKey& key) const
+{
+    for (const auto& provider: m_providers) {
+        if (provider->GetDDKey(pubkey, key)) return true;
     }
     return false;
 }
@@ -638,4 +675,57 @@ std::vector<std::tuple<uint8_t, uint8_t, std::vector<unsigned char>>> TaprootBui
         }
     }
     return tuples;
+}
+
+void P2MRDDSpendData::Merge(P2MRDDSpendData other)
+{
+    if (merkle_root.IsNull() && !other.merkle_root.IsNull()) {
+        merkle_root = other.merkle_root;
+    }
+    for (auto& [key, control_blocks] : other.scripts) {
+        scripts[key].merge(std::move(control_blocks));
+    }
+}
+
+P2MRDDSpendData BuildP2MRDDSpendData(TaprootBuilder builder)
+{
+    // A P2MRDD script tree is the same as a Taproot script tree, and a P2MRDD control block is a Taproot control
+    // block without the internal key. So build the tree as a Taproot output with a placeholder internal key (the
+    // NUMS point), and remove the internal key (and the output key parity) from the control blocks.
+    assert(builder.IsComplete() && builder.HasScripts());
+    builder.Finalize(XOnlyPubKey::NUMS_H);
+    TaprootSpendData tr_spenddata{builder.GetSpendData()};
+    P2MRDDSpendData ret;
+    ret.merkle_root = tr_spenddata.merkle_root;
+    for (const auto& [key, control_blocks] : tr_spenddata.scripts) {
+        for (const auto& control : control_blocks) {
+            assert(control.size() >= TAPROOT_CONTROL_BASE_SIZE);
+            std::vector<unsigned char> p2mrdd_control{static_cast<unsigned char>(control[0] & TAPROOT_LEAF_MASK)};
+            p2mrdd_control.insert(p2mrdd_control.end(), control.begin() + TAPROOT_CONTROL_BASE_SIZE, control.end());
+            ret.scripts[key].insert(std::move(p2mrdd_control));
+        }
+    }
+    return ret;
+}
+
+std::optional<std::vector<std::tuple<int, std::vector<unsigned char>, int>>> InferP2MRDDTree(const P2MRDDSpendData& spenddata)
+{
+    if (spenddata.merkle_root.IsNull() || spenddata.scripts.empty()) return std::nullopt;
+    // Convert to equivalent Taproot spend data, with the placeholder internal key used in BuildP2MRDDSpendData().
+    const auto tweak{XOnlyPubKey::NUMS_H.CreateTapTweak(&spenddata.merkle_root)};
+    if (!tweak) return std::nullopt;
+    const auto& [output_key, parity] = *tweak;
+    TaprootSpendData tr_spenddata;
+    tr_spenddata.internal_key = XOnlyPubKey::NUMS_H;
+    tr_spenddata.merkle_root = spenddata.merkle_root;
+    for (const auto& [key, control_blocks] : spenddata.scripts) {
+        for (const auto& control : control_blocks) {
+            if (control.empty()) return std::nullopt;
+            std::vector<unsigned char> tr_control{static_cast<unsigned char>((control[0] & TAPROOT_LEAF_MASK) | (parity ? 1 : 0))};
+            tr_control.insert(tr_control.end(), XOnlyPubKey::NUMS_H.begin(), XOnlyPubKey::NUMS_H.end());
+            tr_control.insert(tr_control.end(), control.begin() + 1, control.end());
+            tr_spenddata.scripts[key].insert(std::move(tr_control));
+        }
+    }
+    return InferTaprootTree(tr_spenddata, output_key);
 }

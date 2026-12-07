@@ -9,10 +9,15 @@
 #include <key.h>
 #include <uint256.h>
 
+#include <support/allocators/secure.h>
+
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace doubledummy {
 
@@ -43,6 +48,9 @@ public:
     /** Compute the public key. Requires IsValid(). */
     DDPubKey GetPubKey() const;
 
+    /** Get the serialized private key (PRIVKEY_SIZE bytes, opaque; can be loaded with Set()). Requires IsValid(). */
+    std::vector<unsigned char, secure_allocator<unsigned char>> GetPrivKey() const;
+
     /**
      * Create a DoubleDummy signature over msg. sig must be exactly SIGNATURE_SIZE bytes.
      * Additional nonce entropy is provided through aux (as in BIP340).
@@ -54,6 +62,15 @@ public:
 
 /** Generate a new random DoubleDummy private key. */
 DDKey GenerateRandomDDKey() noexcept;
+
+/** Version byte of the Base58Check encoding of DoubleDummy private keys (the same on all networks). */
+inline constexpr unsigned char PRIVKEY_BASE58_VERSION{0xdd};
+
+/** Encode a private key as Base58Check of PRIVKEY_BASE58_VERSION and the serialized private key. Requires IsValid(). */
+std::string EncodeDDSecret(const DDKey& key);
+
+/** Decode a private key encoded with EncodeDDSecret(). Returns std::nullopt if invalid. */
+std::optional<DDKey> DecodeDDSecret(std::string_view str);
 
 namespace detail {
 

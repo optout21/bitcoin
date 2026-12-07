@@ -121,7 +121,7 @@ ImportResult ImportDescriptor(CWallet& wallet, const ImportDescriptorRequest& re
     }
 
     // If the wallet disabled private keys, abort if private keys exist
-    if (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && !keys.keys.empty()) {
+    if (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && (!keys.keys.empty() || !keys.dd_keys.empty())) {
         return ImportResult(
             WalletErrorCode::GenericError,
             "Cannot import private keys to a wallet with private keys disabled",
@@ -153,7 +153,7 @@ ImportResult ImportDescriptor(CWallet& wallet, const ImportDescriptorRequest& re
 
         // If private keys are enabled, check some things.
         if (!wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
-            if (keys.keys.empty()) {
+            if (keys.keys.empty() && keys.dd_keys.empty()) {
                 return ImportResult(
                     WalletErrorCode::GenericError,
                     "Cannot import descriptor without private keys to a wallet with private keys enabled",
@@ -216,7 +216,7 @@ ImportResult ImportDescriptor(CWallet& wallet, const ImportDescriptorRequest& re
                 wallet.AddActiveScriptPubKeyMan(spk_manager.GetID(), *w_desc.descriptor->GetOutputType(), desc_internal);
             }
         } else {
-            if (w_desc.descriptor->GetOutputType()) {
+            if (w_desc.descriptor->GetOutputType() && w_desc.descriptor->GetOutputType() != OutputType::P2MRDD) {
                 wallet.DeactivateScriptPubKeyMan(spk_manager.GetID(), *w_desc.descriptor->GetOutputType(), desc_internal);
             }
         }

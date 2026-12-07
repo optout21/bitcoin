@@ -82,6 +82,9 @@ struct SignatureData;
 
 using LoadWalletFn = std::function<void(std::unique_ptr<interfaces::Wallet> wallet)>;
 
+/** Whether P2MRDD outputs (DoubleDummy exercise) are available on the current chain (the "checkddsig" deployment is enabled). */
+bool IsP2MRDDAvailable();
+
 struct bilingual_str;
 
 namespace wallet {
@@ -770,6 +773,10 @@ public:
 
     util::Result<CTxDestination> GetNewDestination(OutputType type, const std::string& label);
     util::Result<CTxDestination> GetNewChangeDestination(OutputType type);
+
+    /** Create a new P2MRDD destination (DoubleDummy exercise): a new stand-alone DoubleDummy key, in a new
+     *  mrdd(ddpk(KEY)) descriptor. Receiving addresses (not internal) are added to the address book with the label. */
+    util::Result<CTxDestination> CreateP2MRDDDestination(const std::string& label, bool internal) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     bool IsMine(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMine(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
