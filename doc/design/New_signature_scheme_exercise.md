@@ -663,7 +663,123 @@ wallet that has P2MRDD keys); the keys survive a wallet reload; `listdescriptors
 another wallet (with private keys to spend, and watch-only); descriptor RPCs; PSBT signing (`walletprocesspsbt`,
 `send`), and a signer without the descriptor; unsupported RPCs.
 Storing and loading DoubleDummy keys in the wallet database (also encrypted) is tested through reloading wallets.
-- Manual test on a custom signet: extend the Lesson 3 steps, with a P2MRDD address from node B's wallet,
-and spending it back to node A's wallet.
+- Manual test on a custom signet: see below.
+
+### Manual end-to-end test on a custom signet
+
+These steps extend the manual test of Lesson 3 ("Manual test: sending to a P2MRDD address on a custom signet"):
+instead of generating the P2MRDD address with the Python test framework, node B's wallet creates it, receives coins
+on it, and spends them back to node A's wallet, also with P2MRDD change.
+
+1. **Set up and fund node A as in Lesson 3, steps 1-5**, with one change in step 2: also add `fallbackfee=0.0001` to the
+`[signet]` section of node B's `bitcoin.conf`, as node B's wallet sends transactions too (a fresh signet has no fee
+estimates; without it, sending fails with "Fee estimation failed. Fallbackfee is disabled").
+The variables `$DIR`, `$A`, `$B`, and `$OLD` are as in Lesson 3.
+
+2. **Create a wallet and a P2MRDD address on node B** (this replaces Lesson 3, step 6):
+
+   ```
+   $B createwallet bob
+   NEW=$($B -rpcwallet=bob getnewaddress "from alice" p2mrdd)    # tb1d...
+   $B -rpcwallet=bob getaddressinfo $NEW
+   ```
+
+   The address belongs to the wallet (`"ismine": true`, `"solvable": true`), and its descriptor is a new
+   `mrdd(ddpk(...))` descriptor with a new stand-alone key (`"desc"`), with `"witness_version": 13`.
+
+3. **Send to the new address from node A, and mine a block**, as in Lesson 3, steps 7-8.
+Node B's wallet shows the coins (unconfirmed before the block, then confirmed):
+
+   ```
+   $B -rpcwallet=bob getbalance      # 1.00000000
+   $B -rpcwallet=bob listunspent     # "address": "tb1d...", "spendable": true, "desc": "mrdd(ddpk(...))"
+   ```
+
+4. **Spend from the P2MRDD address back to node A's wallet:**
+
+   ```
+   BACK=$($A -rpcwallet=alice getnewaddress "from bob")
+   TXID=$($B -rpcwallet=bob sendtoaddress $BACK 0.4)
+   $B -rpcwallet=bob -named gettransaction txid=$TXID verbose=true
+   ```
+
+   If sending fails with "Fee estimation failed. Fallbackfee is disabled", node B is missing the `fallbackfee`
+   setting (see step 1). Add it, and restart node B (bob's wallet and coins are kept):
+
+   ```
+   $B stop
+   echo "fallbackfee=0.0001" >> $DIR/nodeB/bitcoin.conf    # appended to the [signet] section
+   build/bin/bitcoind -datadir=$DIR/nodeB -daemon
+   $B -rpcwait getconnectioncount    # 1
+   $B loadwallet bob
+   ```
+
+   In `"decoded"`, the input's `"txinwitness"` has 3 elements: the DoubleDummy signature (128 bytes), the leaf script
+   `<DD pubkey> OP_CHECKDDSIG` (66 bytes), and the control block (1 byte, `c0`). The change goes to a regular
+   (`bech32`) change address of bob's wallet.
+
+   The transaction is relayed to node A within a few seconds; wait until it is in node A's mempool
+   before mining, otherwise it only gets into a later block:
+
+   ```
+   $A getrawmempool                                 # contains $TXID
+   $A generatetoaddress 1 $OLD 1000000000
+   $A -rpcwallet=alice getreceivedbyaddress $BACK   # 0.40000000
+   ```
+
+5. **Send with P2MRDD change**, using the `change_type` option of `send`:
+
+   ```
+   RES=$($B -rpcwallet=bob -named send outputs="{\"$BACK\": 0.1}" change_type=p2mrdd)
+   echo "$RES"                      # "txid": "...", "complete": true
+   TXID=$(echo "$RES" | python3 -c 'import json, sys; print(json.load(sys.stdin)["txid"])')
+   $B -rpcwallet=bob -named gettransaction txid=$TXID verbose=true     # the change output is "witness_v13_p2mrdd"
+   ```
+
+   The change output is the one with the type `witness_v13_p2mrdd` (the other one goes to `$BACK`); check it with the
+   wallet:
+
+   ```
+   CHANGE=$($B -rpcwallet=bob -named gettransaction txid=$TXID verbose=true | python3 -c 'import json, sys; print([o["scriptPubKey"]["address"] for o in json.load(sys.stdin)["decoded"]["vout"] if o["scriptPubKey"]["type"] == "witness_v13_p2mrdd"][0])')
+   $B -rpcwallet=bob getaddressinfo $CHANGE    # "ismine": true, "ischange": true
+   ```
+
+   The change address also gets a new key and descriptor. (It is created before the transaction is built, so a failed
+   `send` with `change_type=p2mrdd` still leaves a new, unused P2MRDD descriptor in the wallet.)
+   Wait for the transaction in node A's mempool, and mine a block, as above:
+
+   ```
+   $A getrawmempool                                 # contains $TXID
+   $A generatetoaddress 1 $OLD 1000000000
+   ```
+
+6. **Spend the P2MRDD change** (by now the only coin of bob's wallet):
+
+   ```
+   TXID=$($B -rpcwallet=bob sendtoaddress $BACK 0.3)
+   $B -rpcwallet=bob -named gettransaction txid=$TXID verbose=true     # again a P2MRDD input, with 3 witness elements
+   ```
+
+   Wait for the transaction in node A's mempool, and mine a block. Then node A's wallet has received
+   0.4 + 0.1 + 0.3 = 0.8 on `$BACK`:
+
+   ```
+   $A getrawmempool                                 # contains $TXID
+   $A generatetoaddress 1 $OLD 1000000000
+   $A -rpcwallet=alice getreceivedbyaddress $BACK   # 0.80000000
+   ```
+
+7. **Back up the keys.** As the keys are not derived from a seed, every new P2MRDD address (including change) needs a
+new backup. `listdescriptors` with private keys shows one non-active `mrdd()` descriptor per P2MRDD address, with the
+private key in Base58Check:
+
+   ```
+   $B -rpcwallet=bob listdescriptors true    # "desc": "mrdd(ddpk(<private key>))#...", "active": false
+   ```
+
+8. **Clean up** as in Lesson 3, step 9.
+
+(These steps were verified with two local nodes: the coins went from node A's wallet to the P2MRDD address of node B's
+wallet, and back, also through P2MRDD change.)
 
 
