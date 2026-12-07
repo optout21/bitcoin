@@ -74,6 +74,7 @@ add_library(bitcoin_consensus STATIC EXCLUDE_FROM_ALL
   arith_uint256.cpp
   consensus/merkle.cpp
   consensus/tx_check.cpp
+  doubledummy/pubkey.cpp
   hash.cpp
   primitives/block.cpp
   primitives/transaction.cpp
@@ -122,6 +123,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   compressor.cpp
   core_io.cpp
   deploymentinfo.cpp
+  doubledummy/key.cpp
   external_signer.cpp
   init/common.cpp
   ipc/listen.cpp

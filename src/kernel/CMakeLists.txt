@@ -28,6 +28,7 @@ add_library(bitcoinkernel
   ../dbwrapper.cpp
   ../deploymentinfo.cpp
   ../deploymentstatus.cpp
+  ../doubledummy/pubkey.cpp
   ../flatfile.cpp
   ../hash.cpp
   ../node/blockstorage.cpp

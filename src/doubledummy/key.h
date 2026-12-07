@@ -1,0 +1,74 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_DOUBLEDUMMY_KEY_H
+#define BITCOIN_DOUBLEDUMMY_KEY_H
+
+#include <doubledummy/pubkey.h>
+#include <key.h>
+#include <uint256.h>
+
+#include <array>
+#include <cstddef>
+#include <span>
+#include <string_view>
+
+namespace doubledummy {
+
+/**
+ * A DoubleDummy private key: two independent secp256k1 private keys.
+ * See doubledummy/pubkey.h for a description of the scheme.
+ */
+class DDKey
+{
+private:
+    std::array<CKey, 2> m_keys;
+
+public:
+    DDKey() = default;
+
+    /** Initialize from exactly PRIVKEY_SIZE bytes. The result is invalid if either half is not a valid private key. */
+    void Set(std::span<const unsigned char> bytes);
+
+    /** Generate a new private key using a cryptographic PRNG. */
+    void MakeNewKey();
+
+    /** Whether both component keys are valid. */
+    bool IsValid() const { return m_keys[0].IsValid() && m_keys[1].IsValid(); }
+
+    /** Return one of the two component keys (index 0 or 1). */
+    const CKey& GetComponent(size_t index) const { return m_keys.at(index); }
+
+    /** Compute the public key. Requires IsValid(). */
+    DDPubKey GetPubKey() const;
+
+    /**
+     * Create a DoubleDummy signature over msg. sig must be exactly SIGNATURE_SIZE bytes.
+     * Additional nonce entropy is provided through aux (as in BIP340).
+     */
+    bool Sign(const uint256& msg, std::span<unsigned char> sig, const uint256& aux) const;
+
+    friend bool operator==(const DDKey&, const DDKey&) = default;
+};
+
+/** Generate a new random DoubleDummy private key. */
+DDKey GenerateRandomDDKey() noexcept;
+
+namespace detail {
+
+/**
+ * Create a BIP340-style Schnorr signature with key, using challenge_tag for the challenge hash.
+ * With challenge_tag == "BIP0340/challenge" this is exactly BIP340 signing.
+ * sig must be exactly 64 bytes.
+ */
+bool SignSchnorrTagged(std::string_view challenge_tag,
+                       const CKey& key,
+                       const uint256& msg,
+                       std::span<unsigned char> sig,
+                       const uint256& aux);
+
+} // namespace detail
+} // namespace doubledummy
+
+#endif // BITCOIN_DOUBLEDUMMY_KEY_H
