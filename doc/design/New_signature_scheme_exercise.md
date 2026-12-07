@@ -327,6 +327,143 @@ with a Python helper for P2MRDD script trees (`p2mrdd_construct()` in `test_fram
 P2MRDD outputs now (`feature_taproot.py`, `p2p_segwit.py`, `transaction_tests.cpp`, `script_standard_tests.cpp`),
 and `rpc_blockchain.py` expects the `P2MRDD` script flag.
 
+### Manual test: sending to a P2MRDD address on a custom signet
+
+These steps send coins from a regular ("old") wallet address to a new P2MRDD address, on a custom signet
+with two nodes, using wallet RPCs. Spending from the P2MRDD address with the wallet needs Lesson 4.
+
+1. **Build** `bitcoind` and `bitcoin-cli` (with wallet support), e.g. in `build/bin`.
+
+2. **Configure two nodes.** The challenge `51` (`OP_TRUE`) makes a custom signet on which blocks don't need
+to be signed, so they can be mined with `generatetoaddress`. On custom signets, `OP_CHECKDDSIG` and P2MRDD are
+active from block 1. Node A listens, node B connects to it (note that `connect` also disables listening).
+
+   ```
+   DIR=/tmp/dd-signet
+   mkdir -p $DIR/nodeA $DIR/nodeB
+
+   cat > $DIR/nodeA/bitcoin.conf <<'EOF'
+   signet=1
+   [signet]
+   signetchallenge=51
+   bind=127.0.0.1:39001
+   rpcport=39101
+   rpcuser=dd
+   rpcpassword=dd
+   fallbackfee=0.0001
+   EOF
+
+   cat > $DIR/nodeB/bitcoin.conf <<'EOF'
+   signet=1
+   [signet]
+   signetchallenge=51
+   connect=127.0.0.1:39001
+   rpcport=39102
+   rpcuser=dd
+   rpcpassword=dd
+   EOF
+   ```
+
+3. **Start the nodes**, and check that they are connected (both should show 1 connection):
+
+   ```
+   build/bin/bitcoind -datadir=$DIR/nodeA -daemon
+   build/bin/bitcoind -datadir=$DIR/nodeB -daemon
+   A="build/bin/bitcoin-cli -datadir=$DIR/nodeA"
+   B="build/bin/bitcoin-cli -datadir=$DIR/nodeB"
+   $A -rpcwait getconnectioncount
+   $B -rpcwait getconnectioncount
+   ```
+
+   The new rules are active from block 1, so with only the genesis block, `$B getdeploymentinfo` lists just
+   `P2SH`, `TAPROOT`, and `WITNESS` in `script_flags`; check them again after step 5.
+
+4. **Create a wallet and an "old" address** on node A (the default address type, `bech32`):
+
+   ```
+   $A createwallet alice
+   OLD=$($A -rpcwallet=alice getnewaddress)
+   ```
+
+5. **Fund the old address** by mining 101 blocks to it (coinbase outputs can be spent after 100 confirmations).
+Signet keeps proof of work at its minimum difficulty, which needs a few million hashes per block, so the
+maximum number of tries (the third argument) has to be raised from its default of 1 million.
+This takes several minutes (about 2-4 seconds per block).
+
+   ```
+   $A generatetoaddress 101 $OLD 1000000000
+   $A -rpcwallet=alice getbalance    # 50.00000000
+   $B getblockcount                  # 101
+   ```
+
+   Now the new rules are active: `$B getdeploymentinfo` lists `CHECKDDSIG` and `P2MRDD` in `script_flags`
+   (besides the other active flags).
+
+6. **Generate a new P2MRDD address.** The wallet can't create DoubleDummy keys or P2MRDD addresses yet (Lesson 4),
+so use the Python test framework, which can. Run this from `test/functional`; it creates a DoubleDummy key,
+a script tree with the single leaf `<DD pubkey> OP_CHECKDDSIG`, and its signet address (keep the output, e.g. to
+spend the coins later):
+
+   ```
+   cd test/functional
+   python3 -I - <<'EOF'
+   import sys
+   sys.path.insert(0, ".")
+   from test_framework.doubledummy import generate_dd_privkey, compute_dd_pubkey
+   from test_framework.script import CScript, OP_CHECKDDSIG, p2mrdd_construct
+   from test_framework.segwit_addr import encode_segwit_address
+
+   privkey = generate_dd_privkey()
+   leaf = CScript([compute_dd_pubkey(privkey), OP_CHECKDDSIG])
+   p2mrdd = p2mrdd_construct([("dd", leaf)])
+   print("privkey:     ", privkey.hex())
+   print("leaf script: ", leaf.hex())
+   print("merkle root: ", p2mrdd.merkle_root.hex())
+   print("scriptPubKey:", p2mrdd.scriptPubKey.hex())
+   print("address:     ", encode_segwit_address("tb", 13, p2mrdd.merkle_root))
+   EOF
+   cd -
+   NEW=tb1d...    # the address printed above
+   ```
+
+   Check the address with the node:
+
+   ```
+   $B validateaddress $NEW    # "isvalid": true, "witness_version": 13
+   ```
+
+7. **Send from the old address to the new one**, with the wallet:
+
+   ```
+   TXID=$($A -rpcwallet=alice sendtoaddress $NEW 1.0)
+   ```
+
+   The transaction is relayed to node B; its output to the new address has the type `witness_v13_p2mrdd`:
+
+   ```
+   $B getrawmempool                 # contains $TXID
+   $B getrawtransaction $TXID 1     # vout: "type": "witness_v13_p2mrdd", "address": "tb1d..."
+   ```
+
+8. **Mine a block**, and find the new output in the UTXO set of node B:
+
+   ```
+   $A generatetoaddress 1 $OLD 1000000000
+   $B getrawmempool                                     # []
+   $B scantxoutset start "[\"addr($NEW)\"]"             # "total_amount": 1.00000000
+   ```
+
+9. **Clean up:**
+
+   ```
+   $A stop
+   $B stop
+   rm -rf $DIR
+   ```
+
+(These steps were verified with two local nodes: the transaction was relayed from node A to node B, and
+mined in block 102.)
+
 
 ## Lesson 4: Wallet support
 
