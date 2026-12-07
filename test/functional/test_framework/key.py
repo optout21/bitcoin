@@ -238,12 +238,13 @@ def tweak_add_pubkey(key, tweak):
         return None
     return (Q.to_bytes_xonly(), not Q.y.is_even())
 
-def verify_schnorr(key, sig, msg):
+def verify_schnorr(key, sig, msg, challenge_tag="BIP0340/challenge"):
     """Verify a Schnorr signature (see BIP 340).
 
     - key is a 32-byte xonly pubkey (computed using compute_xonly_pubkey).
     - sig is a 64-byte Schnorr signature
     - msg is a variable-length message
+    - challenge_tag is the tag of the challenge hash (only differs from BIP 340 for DoubleDummy)
     """
     assert_equal(len(key), 32)
     assert_equal(len(sig), 64)
@@ -257,7 +258,7 @@ def verify_schnorr(key, sig, msg):
     s = int.from_bytes(sig[32:64], 'big')
     if s >= ORDER:
         return False
-    e = int.from_bytes(TaggedHash("BIP0340/challenge", sig[0:32] + key + msg), 'big') % ORDER
+    e = int.from_bytes(TaggedHash(challenge_tag, sig[0:32] + key + msg), 'big') % ORDER
     R = secp256k1.GE.mul((s, secp256k1.G), (-e, P))
     if R.infinity or not R.y.is_even():
         return False
@@ -265,8 +266,10 @@ def verify_schnorr(key, sig, msg):
         return False
     return True
 
-def sign_schnorr(key, msg, aux=None, flip_p=False, flip_r=False):
-    """Create a Schnorr signature (see BIP 340)."""
+def sign_schnorr(key, msg, aux=None, flip_p=False, flip_r=False, challenge_tag="BIP0340/challenge"):
+    """Create a Schnorr signature (see BIP 340).
+
+    challenge_tag is the tag of the challenge hash (only differs from BIP 340 for DoubleDummy)."""
 
     if aux is None:
         aux = bytes(32)
@@ -285,7 +288,7 @@ def sign_schnorr(key, msg, aux=None, flip_p=False, flip_r=False):
     assert_not_equal(kp, 0)
     R = kp * secp256k1.G
     k = kp if R.y.is_even() != flip_r else ORDER - kp
-    e = int.from_bytes(TaggedHash("BIP0340/challenge", R.to_bytes_xonly() + P.to_bytes_xonly() + msg), 'big') % ORDER
+    e = int.from_bytes(TaggedHash(challenge_tag, R.to_bytes_xonly() + P.to_bytes_xonly() + msg), 'big') % ORDER
     return R.to_bytes_xonly() + ((k + e * sec) % ORDER).to_bytes(32, 'big')
 
 

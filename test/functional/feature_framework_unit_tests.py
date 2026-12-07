@@ -21,6 +21,7 @@ TEST_FRAMEWORK_MODULES = [
     "blocktools",
     "compressor",
     "crypto.chacha20",
+    "doubledummy",
     "crypto.ellswift",
     "extendedkey",
     "key",

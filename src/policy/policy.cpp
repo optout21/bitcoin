@@ -11,6 +11,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <doubledummy/pubkey.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
@@ -262,6 +263,20 @@ TxValidationState ValidateInputsStandardness(const CTransaction& tx, const CCoin
     return state;
 }
 
+static_assert(MAX_STANDARD_TAPSCRIPT_DD_STACK_ITEM_SIZE == doubledummy::SIGNATURE_SIZE + 1);
+
+/** Whether a tapscript contains OP_CHECKDDSIG (as an opcode, not as data). */
+static bool TapscriptUsesCheckDDSig(std::span<const unsigned char> script_bytes)
+{
+    const CScript script(script_bytes.begin(), script_bytes.end());
+    CScript::const_iterator pc{script.begin()};
+    opcodetype opcode;
+    while (script.GetOp(pc, opcode)) {
+        if (opcode == OP_CHECKDDSIG) return true;
+    }
+    return false;
+}
+
 bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 {
     if (tx.IsCoinBase())
@@ -336,9 +351,15 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 if (control_block.empty()) return false; // Empty control block is invalid
                 if ((control_block[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
                     // Leaf version 0xc0 (aka Tapscript, see BIP 342)
+                    // DoubleDummy signatures (with hash type) are larger than the usual stack item size limit,
+                    // so allow them in scripts using OP_CHECKDDSIG. (If OP_CHECKDDSIG is not active, these
+                    // scripts are non-standard anyway, as it is OP_SUCCESS221.)
+                    const unsigned int max_item_size{TapscriptUsesCheckDDSig(stack[stack.size() - 2]) ?
+                        std::max<unsigned int>(MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE, MAX_STANDARD_TAPSCRIPT_DD_STACK_ITEM_SIZE) :
+                        MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE};
                     // Ignore the script and control block.
                     for (const auto item : stack | std::views::take(stack.size() - 2)) {
-                        if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
+                        if (item.size() > max_item_size) return false;
                     }
                 }
             } else if (stack.size() == 1) {

@@ -32,6 +32,7 @@ add_executable(test_bitcoin
   caches_tests.cpp
   chain_tests.cpp
   chainstate_write_tests.cpp
+  checkddsig_tests.cpp
   checkqueue_tests.cpp
   cluster_linearize_tests.cpp
   coins_tests.cpp

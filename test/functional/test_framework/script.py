@@ -256,6 +256,9 @@ OP_NOP10 = CScriptOp(0xb9)
 # BIP 342 opcodes (Tapscript)
 OP_CHECKSIGADD = CScriptOp(0xba)
 
+# DoubleDummy signature scheme exercise (tapscript only, redefines OP_SUCCESS221)
+OP_CHECKDDSIG = CScriptOp(0xdd)
+
 OP_INVALIDOPCODE = CScriptOp(0xff)
 
 OPCODE_NAMES.update({
@@ -371,6 +374,7 @@ OPCODE_NAMES.update({
     OP_NOP9: 'OP_NOP9',
     OP_NOP10: 'OP_NOP10',
     OP_CHECKSIGADD: 'OP_CHECKSIGADD',
+    OP_CHECKDDSIG: 'OP_CHECKDDSIG',
     OP_INVALIDOPCODE: 'OP_INVALIDOPCODE',
 })
 

@@ -8,6 +8,7 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <doubledummy/pubkey.h>
 #include <prevector.h>
 #include <pubkey.h>
 #include <script/script.h>
@@ -1108,6 +1109,39 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 }
                 break;
 
+                case OP_CHECKDDSIG:
+                {
+                    // OP_CHECKDDSIG is only available in tapscript, and only if enabled. Otherwise, in tapscript
+                    // it is OP_SUCCESS221 (handled in ExecuteWitnessScript), and elsewhere an invalid opcode.
+                    if (sigversion != SigVersion::TAPSCRIPT || !(flags & SCRIPT_VERIFY_CHECKDDSIG)) {
+                        return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+                    }
+
+                    // (sig pubkey -- bool)
+                    if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+
+                    const valtype& sig = stacktop(-2);
+                    const valtype& pubkey = stacktop(-1);
+
+                    if (pubkey.size() != doubledummy::PUBKEY_SIZE) return set_error(serror, SCRIPT_ERR_DD_PUBKEY_SIZE);
+
+                    // As in BIP342, an empty signature is a failed check that does not abort the script,
+                    // while a non-empty invalid signature fails the script.
+                    const bool success{!sig.empty()};
+                    if (success) {
+                        assert(execdata.m_validation_weight_left_init);
+                        execdata.m_validation_weight_left -= VALIDATION_WEIGHT_PER_DDSIGOP_PASSED;
+                        if (execdata.m_validation_weight_left < 0) {
+                            return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+                        }
+                        if (!checker.CheckDDSignature(sig, pubkey, sigversion, execdata, serror)) return false;
+                    }
+                    popstack(stack);
+                    popstack(stack);
+                    stack.push_back(success ? vchTrue : vchFalse);
+                }
+                break;
+
                 case OP_CHECKMULTISIG:
                 case OP_CHECKMULTISIGVERIFY:
                 {
@@ -1756,6 +1790,38 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(std::span<cons
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyDDSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    return doubledummy::DDPubKey{pubkey}.Verify(sighash, sig);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckDDSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+    // The caller is responsible for enforcing the public key size.
+    assert(pubkey.size() == doubledummy::PUBKEY_SIZE);
+    // Empty signatures are handled by the caller (OP_CHECKDDSIG in EvalScript).
+    if (sig.size() != doubledummy::SIGNATURE_SIZE && sig.size() != doubledummy::SIGNATURE_SIZE + 1) {
+        return set_error(serror, SCRIPT_ERR_DD_SIG_SIZE);
+    }
+
+    uint8_t hashtype = SIGHASH_DEFAULT;
+    if (sig.size() == doubledummy::SIGNATURE_SIZE + 1) {
+        hashtype = SpanPopBack(sig);
+        if (hashtype == SIGHASH_DEFAULT) return set_error(serror, SCRIPT_ERR_DD_SIG_HASHTYPE);
+    }
+    // The signature message is the same as for OP_CHECKSIG in tapscript.
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, hashtype, sigversion, *this->txdata, m_mdb)) {
+        return set_error(serror, SCRIPT_ERR_DD_SIG_HASHTYPE);
+    }
+    if (!VerifyDDSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_DD_SIG);
+    return true;
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
     // There are two kinds of nLockTime: lock-by-blockheight
@@ -1857,6 +1923,7 @@ static bool ExecuteWitnessScript(std::vector<valtype> stack, const CScript& exec
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
             }
             // New opcodes will be listed here. May use a different sigversion to modify existing opcodes.
+            if (opcode == OP_CHECKDDSIG && (flags & SCRIPT_VERIFY_CHECKDDSIG)) continue;
             if (IsOpSuccess(opcode)) {
                 if (flags & SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS) {
                     return set_error(serror, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS);
@@ -2214,6 +2281,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+        FLAG_NAME(CHECKDDSIG),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

@@ -56,6 +56,9 @@ inline constexpr unsigned int MAX_STANDARD_P2WSH_STACK_ITEMS{100};
 inline constexpr unsigned int MAX_STANDARD_P2WSH_STACK_ITEM_SIZE{80};
 /** The maximum size in bytes of each witness stack item in a standard BIP 342 script (Taproot, leaf version 0xc0) */
 inline constexpr unsigned int MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE{80};
+/** The maximum size of a standard witness stack item in a tapscript spend using OP_CHECKDDSIG
+ *  (a DoubleDummy signature with hash type, see doubledummy::SIGNATURE_SIZE). */
+inline constexpr unsigned int MAX_STANDARD_TAPSCRIPT_DD_STACK_ITEM_SIZE{2 * 64 + 1};
 /** The maximum size in bytes of a standard witnessScript */
 inline constexpr unsigned int MAX_STANDARD_P2WSH_SCRIPT_SIZE{3600};
 /** The maximum size of a standard ScriptSig */
@@ -101,7 +104,8 @@ inline constexpr script_verify_flags MANDATORY_SCRIPT_VERIFY_FLAGS{SCRIPT_VERIFY
                                                              SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY |
                                                              SCRIPT_VERIFY_CHECKSEQUENCEVERIFY |
                                                              SCRIPT_VERIFY_WITNESS |
-                                                             SCRIPT_VERIFY_TAPROOT};
+                                                             SCRIPT_VERIFY_TAPROOT |
+                                                             SCRIPT_VERIFY_CHECKDDSIG};
 
 /**
  * Standard script verification flags that standard transactions will comply

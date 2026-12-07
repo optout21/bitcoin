@@ -1125,7 +1125,12 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    const script_verify_flags scriptVerifyFlags = (m_pool.m_opts.require_standard ? STANDARD_SCRIPT_VERIFY_FLAGS : m_active_chainstate.m_chainman.m_all_consensus_script_flags);
+    script_verify_flags scriptVerifyFlags = (m_pool.m_opts.require_standard ? STANDARD_SCRIPT_VERIFY_FLAGS : m_active_chainstate.m_chainman.m_all_consensus_script_flags);
+    // OP_CHECKDDSIG is only allowed (and enforced) in the mempool once it is active for the next block.
+    // Until then, 0xdd remains OP_SUCCESS221 in tapscript, which is non-standard (SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS).
+    if (!DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_CHECKDDSIG)) {
+        scriptVerifyFlags &= ~script_verify_flags{SCRIPT_VERIFY_CHECKDDSIG};
+    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2309,6 +2314,7 @@ script_verify_flags ChainstateManager::GetAllConsensusScriptFlags(const Consensu
     flags |= add_pending_flag<SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY>(params, Consensus::DEPLOYMENT_CLTV);
     flags |= add_pending_flag<SCRIPT_VERIFY_CHECKSEQUENCEVERIFY>(params, Consensus::DEPLOYMENT_CSV);
     flags |= add_pending_flag<SCRIPT_VERIFY_NULLDUMMY>(params, Consensus::DEPLOYMENT_SEGWIT);
+    flags |= add_pending_flag<SCRIPT_VERIFY_CHECKDDSIG>(params, Consensus::DEPLOYMENT_CHECKDDSIG);
 
     return flags;
 }
@@ -2351,6 +2357,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // Enforce BIP147 NULLDUMMY (activated simultaneously with segwit)
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_SEGWIT)) {
         flags |= SCRIPT_VERIFY_NULLDUMMY;
+    }
+
+    // Enforce OP_CHECKDDSIG (DoubleDummy signature scheme exercise)
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_CHECKDDSIG)) {
+        flags |= SCRIPT_VERIFY_CHECKDDSIG;
     }
 
     // Note: flags returned from this function must also be included in

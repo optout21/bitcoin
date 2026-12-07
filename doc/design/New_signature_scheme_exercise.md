@@ -113,9 +113,22 @@ so no other script limits need to change. (This would be different for many real
 ### Enabling the opcode
 
 The rule is enforced when the new script verification flag `SCRIPT_VERIFY_CHECKDDSIG` is set.
-As activation logic is out of scope, the flag is simply always enabled on signet and regtest, and never on mainnet and testnet.
-It is enabled both for block validation and for mempool acceptance.
-Where it is not enabled, scripts containing `0xdd` remain non-standard due to `SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS`.
+As activation logic is out of scope, the flag is controlled by a new buried deployment, `checkddsig` (an activation height):
+
+- regtest: active from height 1; the height can be changed with `-testactivationheight=checkddsig@<height>`;
+- custom signets (with `-signetchallenge`): active from height 1;
+- mainnet, testnet3, testnet4 and the default signet: never active.
+
+The flag is used for block validation of blocks at or above the activation height, and for mempool acceptance
+once the next block would be at or above it. Before that, `0xdd` remains `OP_SUCCESS221`, and scripts containing it
+are non-standard due to `SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS`.
+
+### Policy
+
+Standardness rules limit tapscript witness stack items to 80 bytes (`MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE`),
+which a DoubleDummy signature (128 or 129 bytes) exceeds. For tapscripts that contain `OP_CHECKDDSIG`,
+the limit is raised to 129 bytes (`MAX_STANDARD_TAPSCRIPT_DD_STACK_ITEM_SIZE`); other tapscripts are not affected.
+(This is a simple rule for the exercise; a real proposal would likely define a more precise one.)
 
 ### Example
 
@@ -143,17 +156,24 @@ add a virtual `CheckDDSignature()` to `BaseSignatureChecker` (returning false by
   - implement `GenericTransactionSignatureChecker::CheckDDSignature()`: hash type handling and
 `SignatureHashSchnorr()`, as in `CheckSchnorrSignature()`, then `doubledummy::DDPubKey::Verify()`.
 - `src/script/script_error.h`, `.cpp`: new errors for wrong public key size, wrong signature size, invalid hash type, and failed verification.
-- `src/validation.cpp` (block script flags), mempool acceptance, and chain parameters: enable the flag on signet and regtest.
-- Optional: signature cache support (`CachingTransactionSignatureChecker`), and script parsing support in `core_io.cpp`
-(which currently only parses opcodes up to `OP_NOP10`).
+- `src/consensus/params.h`, `src/deploymentinfo.cpp`, `src/kernel/chainparams.cpp`, `src/chainparamsbase.cpp`:
+the `checkddsig` buried deployment and its activation heights.
+- `src/validation.h`, `src/validation.cpp`, `src/policy/policy.h`: add the flag to the consensus (and mandatory) flags,
+and enable it for blocks and for the mempool based on the deployment.
+- `src/policy/policy.cpp`: the stack item size limit for tapscripts using `OP_CHECKDDSIG`.
+- Not done (optional): signature cache support (`CachingTransactionSignatureChecker`), script parsing support in `core_io.cpp`
+(which currently only parses opcodes up to `OP_NOP10`), and listing the deployment in the `getdeploymentinfo` RPC
+(the active `CHECKDDSIG` script flag is already shown there).
 
 ### Testing
 
-- Unit tests (`script_tests` style): valid and invalid signatures, empty signature, wrong sizes, hash types,
+- Unit tests (`src/test/checkddsig_tests.cpp`): valid and invalid signatures, empty signature, wrong sizes, hash types,
 validation weight, behavior without the flag (`OP_SUCCESSx`), and in non-tapscript contexts (fails).
-- Functional test on regtest: create a P2TR output with an `OP_CHECKDDSIG` leaf, and spend it.
-(Until Lesson 4, the transaction has to be constructed and signed in the test framework,
-which needs a Python implementation of DoubleDummy signing.)
+- Functional test on regtest (`test/functional/feature_checkddsig.py`): create P2TR outputs with an `OP_CHECKDDSIG` leaf,
+and spend them before and after activation, through the mempool and directly in blocks; also the policy rule above.
+Until Lesson 4, the transactions are constructed and signed in the test framework,
+using a Python implementation of DoubleDummy (`test/functional/test_framework/doubledummy.py`).
+- `feature_taproot.py` no longer treats `0xdd` as `OP_SUCCESSx` on regtest, as `OP_CHECKDDSIG` is active there.
 
 
 ## Lesson 3: New output type

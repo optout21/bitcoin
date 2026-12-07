@@ -113,6 +113,14 @@ std::string ScriptErrorString(const ScriptError serror)
             return "OP_IF/NOTIF argument must be minimal in tapscript";
         case SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY:
             return "Empty public key in tapscript";
+        case SCRIPT_ERR_DD_PUBKEY_SIZE:
+            return "Invalid DoubleDummy public key size";
+        case SCRIPT_ERR_DD_SIG_SIZE:
+            return "Invalid DoubleDummy signature size";
+        case SCRIPT_ERR_DD_SIG_HASHTYPE:
+            return "Invalid DoubleDummy signature hash type";
+        case SCRIPT_ERR_DD_SIG:
+            return "Invalid DoubleDummy signature";
         case SCRIPT_ERR_OP_CODESEPARATOR:
             return "Using OP_CODESEPARATOR in non-witness script";
         case SCRIPT_ERR_SIG_FINDANDDELETE:

@@ -56,6 +56,7 @@ from test_framework.script import (
     OP_16,
     OP_2DROP,
     OP_2DUP,
+    OP_CHECKDDSIG,
     OP_CHECKMULTISIG,
     OP_CHECKMULTISIGVERIFY,
     OP_CHECKSIG,
@@ -677,6 +678,11 @@ TX_STANDARD_VERSIONS = [1, 2, TX_MAX_STANDARD_VERSION]
 # === Actual test cases ===
 
 
+def is_op_success_regtest(opcode):
+    """Whether opcode is an OP_SUCCESSx on regtest, where OP_CHECKDDSIG (OP_SUCCESS221) is active."""
+    return is_op_success(opcode) and opcode != OP_CHECKDDSIG
+
+
 def spenders_taproot_active():
     """Return a list of Spenders for testing post-Taproot activation behavior."""
 
@@ -1181,7 +1187,7 @@ def spenders_taproot_active():
 
     for opval in range(76, 0x100):
         opcode = CScriptOp(opval)
-        if not is_op_success(opcode):
+        if not is_op_success_regtest(opcode):
             continue
         scripts = [
             ("bare_success", CScript([opcode])),
@@ -1213,7 +1219,7 @@ def spenders_taproot_active():
     # Non-OP_SUCCESSx (verify that those aren't accidentally treated as OP_SUCCESSx)
     for opval in range(0, 0x100):
         opcode = CScriptOp(opval)
-        if is_op_success(opcode):
+        if is_op_success_regtest(opcode):
             continue
         scripts = [
             ("normal", CScript([OP_RETURN, opcode] + [OP_NOP] * 75)),
