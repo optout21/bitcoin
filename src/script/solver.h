@@ -31,6 +31,7 @@ enum class TxoutType {
     WITNESS_V0_SCRIPTHASH,
     WITNESS_V0_KEYHASH,
     WITNESS_V1_TAPROOT,
+    WITNESS_V13_P2MRDD, //!< P2MRDD (DoubleDummy exercise): witness v13, Merkle root of a script tree
     WITNESS_UNKNOWN, //!< Only for Witness versions not already defined above
 };
 

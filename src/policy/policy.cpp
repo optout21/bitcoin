@@ -277,6 +277,23 @@ static bool TapscriptUsesCheckDDSig(std::span<const unsigned char> script_bytes)
     return false;
 }
 
+/** Check the stack item size limit for a tapscript spend (P2TR script path, or P2MRDD): the elements of the
+ *  witness stack other than the last two (the script and the control block). */
+static bool AreTapscriptStackItemsStandard(const CScriptWitness& stack)
+{
+    // DoubleDummy signatures (with hash type) are larger than the usual stack item size limit,
+    // so allow them in scripts using OP_CHECKDDSIG. (If OP_CHECKDDSIG is not active, these
+    // scripts are non-standard anyway, as it is OP_SUCCESS221.)
+    const unsigned int max_item_size{TapscriptUsesCheckDDSig(stack[stack.size() - 2]) ?
+        std::max<unsigned int>(MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE, MAX_STANDARD_TAPSCRIPT_DD_STACK_ITEM_SIZE) :
+        MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE};
+    // Ignore the script and control block.
+    for (const auto item : stack | std::views::take(stack.size() - 2)) {
+        if (item.size() > max_item_size) return false;
+    }
+    return true;
+}
+
 bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 {
     if (tx.IsCoinBase())
@@ -351,16 +368,7 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 if (control_block.empty()) return false; // Empty control block is invalid
                 if ((control_block[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
                     // Leaf version 0xc0 (aka Tapscript, see BIP 342)
-                    // DoubleDummy signatures (with hash type) are larger than the usual stack item size limit,
-                    // so allow them in scripts using OP_CHECKDDSIG. (If OP_CHECKDDSIG is not active, these
-                    // scripts are non-standard anyway, as it is OP_SUCCESS221.)
-                    const unsigned int max_item_size{TapscriptUsesCheckDDSig(stack[stack.size() - 2]) ?
-                        std::max<unsigned int>(MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE, MAX_STANDARD_TAPSCRIPT_DD_STACK_ITEM_SIZE) :
-                        MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE};
-                    // Ignore the script and control block.
-                    for (const auto item : stack | std::views::take(stack.size() - 2)) {
-                        if (item.size() > max_item_size) return false;
-                    }
+                    if (!AreTapscriptStackItemsStandard(stack)) return false;
                 }
             } else if (stack.size() == 1) {
                 // Key path spend (1 stack element after removing optional annex)
@@ -368,6 +376,23 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
             } else {
                 // 0 stack elements; this is already invalid by consensus rules
                 return false;
+            }
+        }
+
+        // Check policy limits for P2MRDD spends (DoubleDummy exercise): the same as for Taproot script path spends.
+        if (witnessversion == WITNESS_VERSION_P2MRDD && witnessprogram.size() == WITNESS_V13_P2MRDD_SIZE && !p2sh) {
+            const auto& stack = tx.vin[i].scriptWitness;
+            const auto last = stack.back();
+            if (stack.size() >= 2 && !last.empty() && last[0] == ANNEX_TAG) {
+                // Annexes are nonstandard as long as no semantics are defined for them.
+                return false;
+            }
+            // There is no key path: at least a script and a control block are needed (also by consensus rules).
+            if (stack.size() < 2) return false;
+            const auto control_block = last; // There is no annex, so this is the last element.
+            if (control_block.empty()) return false; // Empty control block is invalid
+            if (control_block[0] == TAPROOT_LEAF_TAPSCRIPT) {
+                if (!AreTapscriptStackItemsStandard(stack)) return false;
             }
         }
     }

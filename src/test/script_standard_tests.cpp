@@ -302,6 +302,21 @@ BOOST_AUTO_TEST_CASE(script_standard_ExtractDestination)
     BOOST_CHECK(ExtractDestination(s, address));
     WitnessUnknown unk_v2{2, ToByteVector(xpk)};
     BOOST_CHECK_EQUAL(std::get<WitnessUnknown>(address), unk_v2);
+    // (except for P2MRDD, see below)
+    // -> segwit version 13 with a 33-byte program is not specified yet
+    s.clear();
+    s << OP_13 << ToByteVector(pubkey);
+    BOOST_CHECK(ExtractDestination(s, address));
+    WitnessUnknown unk_v13{13, ToByteVector(pubkey)};
+    BOOST_CHECK_EQUAL(std::get<WitnessUnknown>(address), unk_v13);
+
+    // TxoutType::WITNESS_V13_P2MRDD (DoubleDummy exercise): segwit version 13 with a 32-byte program
+    s.clear();
+    s << OP_13 << ToByteVector(xpk);
+    BOOST_CHECK(ExtractDestination(s, address));
+    const WitnessV13P2MRDD p2mrdd{uint256{ToByteVector(xpk)}};
+    BOOST_CHECK_EQUAL(std::get<WitnessV13P2MRDD>(address).GetMerkleRoot(), p2mrdd.GetMerkleRoot());
+    BOOST_CHECK(GetScriptForDestination(address) == s);
 }
 
 BOOST_AUTO_TEST_CASE(script_standard_GetScriptFor_)

@@ -1126,10 +1126,12 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     TxValidationState& state = ws.m_state;
 
     script_verify_flags scriptVerifyFlags = (m_pool.m_opts.require_standard ? STANDARD_SCRIPT_VERIFY_FLAGS : m_active_chainstate.m_chainman.m_all_consensus_script_flags);
-    // OP_CHECKDDSIG is only allowed (and enforced) in the mempool once it is active for the next block.
-    // Until then, 0xdd remains OP_SUCCESS221 in tapscript, which is non-standard (SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS).
+    // OP_CHECKDDSIG and P2MRDD are only allowed (and enforced) in the mempool once they are active for the next block.
+    // Until then, 0xdd remains OP_SUCCESS221 in tapscript, and P2MRDD outputs remain unknown witness programs,
+    // both of which are non-standard to spend (SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS and
+    // SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM).
     if (!DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_CHECKDDSIG)) {
-        scriptVerifyFlags &= ~script_verify_flags{SCRIPT_VERIFY_CHECKDDSIG};
+        scriptVerifyFlags &= ~(SCRIPT_VERIFY_CHECKDDSIG | SCRIPT_VERIFY_P2MRDD);
     }
 
     // Check input scripts and signatures.
@@ -2315,6 +2317,7 @@ script_verify_flags ChainstateManager::GetAllConsensusScriptFlags(const Consensu
     flags |= add_pending_flag<SCRIPT_VERIFY_CHECKSEQUENCEVERIFY>(params, Consensus::DEPLOYMENT_CSV);
     flags |= add_pending_flag<SCRIPT_VERIFY_NULLDUMMY>(params, Consensus::DEPLOYMENT_SEGWIT);
     flags |= add_pending_flag<SCRIPT_VERIFY_CHECKDDSIG>(params, Consensus::DEPLOYMENT_CHECKDDSIG);
+    flags |= add_pending_flag<SCRIPT_VERIFY_P2MRDD>(params, Consensus::DEPLOYMENT_CHECKDDSIG);
 
     return flags;
 }
@@ -2359,9 +2362,10 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
-    // Enforce OP_CHECKDDSIG (DoubleDummy signature scheme exercise)
+    // Enforce OP_CHECKDDSIG and P2MRDD (DoubleDummy signature scheme exercise)
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_CHECKDDSIG)) {
         flags |= SCRIPT_VERIFY_CHECKDDSIG;
+        flags |= SCRIPT_VERIFY_P2MRDD;
     }
 
     // Note: flags returned from this function must also be included in

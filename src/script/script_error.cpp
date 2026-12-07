@@ -121,6 +121,12 @@ std::string ScriptErrorString(const ScriptError serror)
             return "Invalid DoubleDummy signature hash type";
         case SCRIPT_ERR_DD_SIG:
             return "Invalid DoubleDummy signature";
+        case SCRIPT_ERR_P2MRDD_WITNESS_SIZE:
+            return "P2MRDD spend requires a script and a control block";
+        case SCRIPT_ERR_P2MRDD_WRONG_CONTROL_SIZE:
+            return "Invalid P2MRDD control block size";
+        case SCRIPT_ERR_P2MRDD_CONTROL_BYTE:
+            return "Invalid P2MRDD control block leaf version byte";
         case SCRIPT_ERR_OP_CODESEPARATOR:
             return "Using OP_CODESEPARATOR in non-witness script";
         case SCRIPT_ERR_SIG_FINDANDDELETE:

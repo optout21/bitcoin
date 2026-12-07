@@ -195,8 +195,10 @@ for Bitcoin, e.g. in later revisions of BIP360.)
 
 ### Design choices
 
-1. **A new witness version: v2.** The rules of witness v1 with 32-byte programs (P2TR) are fixed by BIP341,
-so a new output type needs a new witness version (or program length). Witness v2 programs are currently unencumbered
+1. **A new witness version: v13.** The rules of witness v1 with 32-byte programs (P2TR) are fixed by BIP341,
+so a new output type needs a new witness version (or program length). Version 13 is chosen so that addresses start
+with `bc1d` (`d` is 13 in the bech32 alphabet), for DoubleDummy; this also leaves the next versions free for real proposals.
+Witness v13 programs are currently unencumbered
 (anyone can spend them), so giving them a meaning is a soft fork.
 2. **The program is the Merkle root** of the script tree (32 bytes), not a public key.
 3. **Same script tree as P2TR.** Leaves, leaf versions, and the Merkle tree are computed exactly as in BIP341
@@ -209,8 +211,8 @@ as the signature message commits to the spent output's scriptPubKey.
 
 ### Specification
 
-A P2MRDD output is a native (not P2SH-wrapped) witness v2 output with a 32-byte program:
-`OP_2 <32-byte Merkle root>`.
+A P2MRDD output is a native (not P2SH-wrapped) witness v13 output with a 32-byte program:
+`OP_13 <32-byte Merkle root>`.
 
 When the `SCRIPT_VERIFY_P2MRDD` flag is set, a P2MRDD output is spent as follows:
 
@@ -230,15 +232,15 @@ as the initial stack, and with the same validation weight budget (the size of th
 The signature message for the signature opcodes is the BIP341 message with the BIP342 extension (with this leaf hash).
 8. If the leaf version is not `0xc0`, validation succeeds (reserved for future leaf versions, as in BIP341).
 
-If the `SCRIPT_VERIFY_P2MRDD` flag is not set, witness v2 programs remain unencumbered, as before.
-Witness v2 programs with other lengths, and P2SH-wrapped witness v2 programs, remain unencumbered also with the flag.
+If the `SCRIPT_VERIFY_P2MRDD` flag is not set, witness v13 programs remain unencumbered, as before.
+Witness v13 programs with other lengths, and P2SH-wrapped witness v13 programs, remain unencumbered also with the flag.
 
 ### Enabling the output type
 
 The new script verification flag `SCRIPT_VERIFY_P2MRDD` is enabled by the same `checkddsig` deployment as
 `SCRIPT_VERIFY_CHECKDDSIG` (see Lesson 2), for blocks and for the mempool.
 Before activation, spending P2MRDD outputs is non-standard due to `SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`.
-(Creating outputs to witness v2 programs is already standard, so they can be funded before activation, but
+(Creating outputs to witness v13 programs is already standard, so they can be funded before activation, but
 until activation they are anyone-can-spend by consensus. On a custom signet the deployment is active from block 1.)
 
 ### Policy
@@ -250,9 +252,9 @@ non-standard (`SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION`), and the ta
 
 ### Address format
 
-P2MRDD addresses are the bech32m (BIP350) encoding of witness v2 programs, so they start with
-`bc1z` (mainnet), `tb1z` (testnet and signet), and `bcrt1z` (regtest), and have the same length as P2TR addresses.
-For example: `tb1z2ydj0dym0k7pf6dkg38sh95xlfx7whhq7thv30pxfq3vdjy7702qw82gdf`.
+P2MRDD addresses are the bech32m (BIP350) encoding of witness v13 programs, so they start with
+`bc1d` (mainnet), `tb1d` (testnet and signet), and `bcrt1d` (regtest), and have the same length as P2TR addresses.
+For example: `tb1d2ydj0dym0k7pf6dkg38sh95xlfx7whhq7thv30pxfq3vdjy7702q04vjj8`.
 No new encoding is needed: such addresses can already be parsed (as an unknown witness program),
 and BIP350-compliant wallets can already send to them.
 
@@ -276,13 +278,13 @@ Here the control block is `0xc0` followed by the hash of the other leaf.
 
 | | P2TR | P2MRDD |
 |---|---|---|
-| Witness version / program | v1, 32-byte output key | v2, 32-byte Merkle root |
+| Witness version / program | v1, 32-byte output key | v13, 32-byte Merkle root |
 | Key path | yes (BIP340) | no |
 | Control block | leaf version + internal key + path (33 + 32m bytes) | leaf version + path (1 + 32m bytes) |
 | Leaf scripts | tapscript | tapscript |
-| `TxoutType` | `WITNESS_V1_TAPROOT` | `WITNESS_V2_P2MRDD` (`witness_v2_p2mrdd` in RPCs) |
-| `CTxDestination` | `WitnessV1Taproot` | `WitnessV2P2MRDD` |
-| Address | `bc1p...` | `bc1z...` |
+| `TxoutType` | `WITNESS_V1_TAPROOT` | `WITNESS_V13_P2MRDD` (`witness_v13_p2mrdd` in RPCs) |
+| `CTxDestination` | `WitnessV1Taproot` | `WitnessV13P2MRDD` |
+| Address | `bc1p...` | `bc1d...` |
 
 The wallet `OutputType` (`p2mrdd`) and the output descriptor (`mrdd(...)`) are part of Lesson 4.
 
@@ -290,30 +292,40 @@ The wallet `OutputType` (`p2mrdd`) and the output descriptor (`mrdd(...)`) are p
 
 - `src/script/interpreter.h`, `.cpp`:
   - add the `SCRIPT_VERIFY_P2MRDD` flag;
-  - in `VerifyWitnessProgram()`, add the witness v2 branch: annex handling, control block checks, Merkle root check,
+  - in `VerifyWitnessProgram()`, add the witness v13 branch: annex handling, control block checks, Merkle root check,
 and execution with `ExecuteWitnessScript()` and `SigVersion::TAPSCRIPT`, sharing code with the P2TR script path where possible;
   - a variant of `ComputeTaprootMerkleRoot()` for control blocks without the internal key;
   - in `PrecomputedTransactionData::Init()`, detect P2MRDD spends (currently only 34-byte `OP_1` outputs are
 detected as Taproot), so that the BIP341 signature message data is precomputed.
 - `src/script/script_error.h`, `.cpp`: new errors, e.g. for the wrong control block size or leaf version byte
 (a Merkle root mismatch can reuse `SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH`).
-- `src/script/solver.h`, `.cpp`: the `WITNESS_V2_P2MRDD` output type.
-- `src/addresstype.h`, `.cpp`: the `WitnessV2P2MRDD` destination, and the conversions to and from scripts.
-- `src/key_io.cpp`: encode and decode P2MRDD addresses (bech32m, witness v2, 32-byte program).
+- `src/script/script.h`: `WITNESS_VERSION_P2MRDD` (13).
+- `src/script/solver.h`, `.cpp`: the `WITNESS_V13_P2MRDD` output type.
+- `src/addresstype.h`, `.cpp`: the `WitnessV13P2MRDD` destination, and the conversions to and from scripts.
+- `src/key_io.cpp`: encode and decode P2MRDD addresses (bech32m, witness v13, 32-byte program).
 - `src/script/script.h`, `.cpp`: a helper to recognize P2MRDD scripts (similar to `IsPayToTaproot()`).
 - `src/policy/policy.cpp`: standardness of P2MRDD outputs and spends.
 - `src/validation.h`, `src/validation.cpp`, `src/policy/policy.h`: the new flag, enabled by the `checkddsig` deployment.
-- RPCs: output type names (e.g. in `decodescript`, `validateaddress`), and a script tree helper for tests if needed.
+- `src/script/sign.cpp`, `src/rpc/rawtransaction.cpp`, `src/wallet/scriptpubkeyman.cpp`: handle the new output type
+in the switches over output types (signing P2MRDD spends is not supported yet, see Lesson 4).
+- RPCs: `decodescript` and `validateaddress` report P2MRDD outputs and addresses through the above
+(`WitnessV13P2MRDD` is a `WitnessUnknown` with a defined meaning, like `PayToAnchor`, so generic code handles it).
 
 ### Testing
 
-- Unit tests: valid spends with one and with more leaves; wrong control block sizes and leaf version byte; Merkle root
-mismatch; 1-element witness (no key path); annex; unknown leaf version; behavior without the flag (unencumbered);
-address encoding and decoding (including the example address above).
-- Functional test on regtest: fund P2MRDD outputs from addresses, and spend them with `OP_CHECKDDSIG` leaves,
-before activation (non-standard, but valid in blocks) and after activation (through the mempool and in blocks).
+- Unit tests (`src/test/p2mrdd_tests.cpp`): valid spends with one and with more leaves; wrong control block sizes and
+leaf version byte; Merkle root mismatch; 1-element witness (no key path); annex; unknown leaf version; behavior without
+the flag (unencumbered); P2SH-wrapped and other-size witness v13 programs, and witness v2 programs; output script, solver, and
+address encoding and decoding (including the example address above, on mainnet).
+- Functional test on regtest (`test/functional/feature_p2mrdd.py`): RPCs for P2MRDD scripts and addresses;
+fund P2MRDD outputs, and spend them with `OP_CHECKDDSIG` leaves (including a timelocked one),
+before activation (non-standard, but valid in blocks) and after activation (through the mempool and in blocks);
+policy rules (no key path, annex).
 As in Lesson 2, the spending transactions are built in the test framework,
-which needs a Python helper for P2MRDD script trees (similar to `taproot_construct()`).
+with a Python helper for P2MRDD script trees (`p2mrdd_construct()` in `test_framework/script.py`).
+- Existing tests that used 32-byte witness v13 programs as undefined witness programs were adjusted, as these are
+P2MRDD outputs now (`feature_taproot.py`, `p2p_segwit.py`, `transaction_tests.cpp`, `script_standard_tests.cpp`),
+and `rpc_blockchain.py` expects the `P2MRDD` script flag.
 
 
 ## Lesson 4: Wallet support

@@ -187,6 +187,7 @@ BASE_SCRIPTS = [
     'feature_maxtipage.py',
     'feature_csv_activation.py',
     'feature_checkddsig.py',
+    'feature_p2mrdd.py',
     'feature_segwit.py --v2transport',
     'feature_segwit.py --v1transport',
     'mempool_resurrect.py',

@@ -1456,7 +1456,8 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.empty()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 || m_spent_outputs[inpos].scriptPubKey.IsPayToP2MRDD())) {
+                // (P2MRDD spends, from the DoubleDummy exercise, use the BIP341 signature message as well.)
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
                 // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
@@ -1966,19 +1967,35 @@ uint256 ComputeTapbranchHash(std::span<const unsigned char> a, std::span<const u
     return ss_branch.GetSHA256();
 }
 
+/** Compute a script tree Merkle root from a leaf hash and a Merkle path (a sequence of 32-byte nodes). */
+static uint256 ComputeMerkleRootFromPath(std::span<const unsigned char> path, const uint256& tapleaf_hash)
+{
+    assert(path.size() % TAPROOT_CONTROL_NODE_SIZE == 0);
+    const size_t path_len = path.size() / TAPROOT_CONTROL_NODE_SIZE;
+    uint256 k = tapleaf_hash;
+    for (size_t i = 0; i < path_len; ++i) {
+        std::span node{path.subspan(TAPROOT_CONTROL_NODE_SIZE * i, TAPROOT_CONTROL_NODE_SIZE)};
+        k = ComputeTapbranchHash(k, node);
+    }
+    return k;
+}
+
 uint256 ComputeTaprootMerkleRoot(std::span<const unsigned char> control, const uint256& tapleaf_hash)
 {
     assert(control.size() >= TAPROOT_CONTROL_BASE_SIZE);
     assert(control.size() <= TAPROOT_CONTROL_MAX_SIZE);
     assert((control.size() - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE == 0);
 
-    const int path_len = (control.size() - TAPROOT_CONTROL_BASE_SIZE) / TAPROOT_CONTROL_NODE_SIZE;
-    uint256 k = tapleaf_hash;
-    for (int i = 0; i < path_len; ++i) {
-        std::span node{std::span{control}.subspan(TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * i, TAPROOT_CONTROL_NODE_SIZE)};
-        k = ComputeTapbranchHash(k, node);
-    }
-    return k;
+    return ComputeMerkleRootFromPath(control.subspan(TAPROOT_CONTROL_BASE_SIZE), tapleaf_hash);
+}
+
+uint256 ComputeP2MRDDMerkleRoot(std::span<const unsigned char> control, const uint256& tapleaf_hash)
+{
+    assert(control.size() >= P2MRDD_CONTROL_BASE_SIZE);
+    assert(control.size() <= P2MRDD_CONTROL_MAX_SIZE);
+    assert((control.size() - P2MRDD_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE == 0);
+
+    return ComputeMerkleRootFromPath(control.subspan(P2MRDD_CONTROL_BASE_SIZE), tapleaf_hash);
 }
 
 static bool VerifyTaprootCommitment(const std::vector<unsigned char>& control, const std::vector<unsigned char>& program, const uint256& tapleaf_hash)
@@ -2077,6 +2094,44 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
+    } else if (witversion == WITNESS_VERSION_P2MRDD && program.size() == WITNESS_V13_P2MRDD_SIZE && !is_p2sh && (flags & SCRIPT_VERIFY_P2MRDD)) {
+        // P2MRDD (DoubleDummy exercise): 32-byte non-P2SH witness v13 program, the Merkle root of a script tree,
+        // with no key path. See doc/design/New_signature_scheme_exercise.md.
+        // (Without SCRIPT_VERIFY_P2MRDD, this is an unknown witness program, handled below.)
+        if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+            // Drop annex (this is non-standard; see IsWitnessStandard)
+            const valtype annex = pop();
+            execdata.m_annex_hash = (HashWriter{} << annex).GetSHA256();
+            execdata.m_annex_present = true;
+        } else {
+            execdata.m_annex_present = false;
+        }
+        execdata.m_annex_init = true;
+        // There is no key path: a script and a control block are always needed.
+        if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_P2MRDD_WITNESS_SIZE);
+        const valtype control = pop();
+        const valtype script = pop();
+        if (control.size() < P2MRDD_CONTROL_BASE_SIZE || control.size() > P2MRDD_CONTROL_MAX_SIZE || ((control.size() - P2MRDD_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE) != 0) {
+            return set_error(serror, SCRIPT_ERR_P2MRDD_WRONG_CONTROL_SIZE);
+        }
+        // The first byte is the leaf version; its lowest bit (the output key parity in P2TR) must be 0.
+        if ((control[0] & ~TAPROOT_LEAF_MASK) != 0) return set_error(serror, SCRIPT_ERR_P2MRDD_CONTROL_BYTE);
+        execdata.m_tapleaf_hash = ComputeTapleafHash(control[0], script);
+        if (ComputeP2MRDDMerkleRoot(control, execdata.m_tapleaf_hash) != uint256{program}) {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+        execdata.m_tapleaf_hash_init = true;
+        if (control[0] == TAPROOT_LEAF_TAPSCRIPT) {
+            // Tapscript (leaf version 0xc0), with the same rules as in P2TR
+            exec_script = CScript(script.begin(), script.end());
+            execdata.m_validation_weight_left = ::GetSerializeSize(witness) + VALIDATION_WEIGHT_OFFSET;
+            execdata.m_validation_weight_left_init = true;
+            return ExecuteWitnessScript(std::move(stack), exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
+        }
+        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+        }
+        return set_success(serror);
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {
@@ -2282,6 +2337,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
         FLAG_NAME(CHECKDDSIG),
+        FLAG_NAME(P2MRDD),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

@@ -258,6 +258,13 @@ bool CScript::IsPayToTaproot() const
             (*this)[1] == 0x20);
 }
 
+bool CScript::IsPayToP2MRDD() const
+{
+    return (this->size() == 34 &&
+            (*this)[0] == CScript::EncodeOP_N(WITNESS_VERSION_P2MRDD) &&
+            (*this)[1] == 0x20);
+}
+
 // A witness program is any valid CScript that consists of a 1-byte push opcode
 // followed by a data push between 2 and 40 bytes.
 bool CScript::IsWitnessProgram(int& version, std::vector<unsigned char>& program) const

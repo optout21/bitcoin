@@ -151,6 +151,11 @@ enum class script_verify_flag_name : uint8_t {
     // See the DoubleDummy signature scheme exercise, doc/design/New_signature_scheme_exercise.md.
     SCRIPT_VERIFY_CHECKDDSIG,
 
+    // Enable P2MRDD outputs (32-byte witness v13 programs: Merkle root of tapscript leaves, no key path)
+    //
+    // See the DoubleDummy signature scheme exercise, doc/design/New_signature_scheme_exercise.md.
+    SCRIPT_VERIFY_P2MRDD,
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -250,6 +255,12 @@ inline constexpr size_t TAPROOT_CONTROL_BASE_SIZE = 33;
 inline constexpr size_t TAPROOT_CONTROL_NODE_SIZE = 32;
 inline constexpr size_t TAPROOT_CONTROL_MAX_NODE_COUNT = 128;
 inline constexpr size_t TAPROOT_CONTROL_MAX_SIZE = TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
+
+/** P2MRDD (DoubleDummy exercise, see WITNESS_VERSION_P2MRDD): witness program size, and control block sizes
+ *  (leaf version byte and Merkle path; no internal key). */
+inline constexpr size_t WITNESS_V13_P2MRDD_SIZE = 32;
+inline constexpr size_t P2MRDD_CONTROL_BASE_SIZE = 1;
+inline constexpr size_t P2MRDD_CONTROL_MAX_SIZE = P2MRDD_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
 
 extern const HashWriter HASHER_TAPSIGHASH; //!< Hasher with tag "TapSighash" pre-fed to it.
 extern const HashWriter HASHER_TAPLEAF;    //!< Hasher with tag "TapLeaf" pre-fed to it.
@@ -391,6 +402,9 @@ uint256 ComputeTapbranchHash(std::span<const unsigned char> a, std::span<const u
 /** Compute the BIP341 taproot script tree Merkle root from control block and leaf hash.
  *  Requires control block to have valid length (33 + k*32, with k in {0,1,..,128}). */
 uint256 ComputeTaprootMerkleRoot(std::span<const unsigned char> control, const uint256& tapleaf_hash);
+/** Compute the P2MRDD script tree Merkle root from control block and leaf hash.
+ *  Requires control block to have valid length (1 + k*32, with k in {0,1,..,128}). */
+uint256 ComputeP2MRDDMerkleRoot(std::span<const unsigned char> control, const uint256& tapleaf_hash);
 
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, script_verify_flags flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* error = nullptr);
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, script_verify_flags flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* error = nullptr);

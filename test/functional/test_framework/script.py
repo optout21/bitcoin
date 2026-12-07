@@ -944,5 +944,24 @@ def taproot_construct(pubkey, scripts=None, treat_internal_as_infinity=False):
     leaves = dict((name, TaprootLeafInfo(script, version, merklebranch, leaf)) for name, version, script, merklebranch, leaf in ret)
     return TaprootInfo(CScript([OP_1, tweaked]), pubkey, negated + 0, tweak, leaves, h, tweaked)
 
+# A P2MRDDInfo object (DoubleDummy exercise) has the following fields:
+# - scriptPubKey: the scriptPubKey (witness v13 CScript)
+# - leaves: a dict of name -> TaprootLeafInfo objects for all known leaves
+# - merkle_root: the script tree's Merkle root (32 bytes)
+P2MRDDInfo = namedtuple("P2MRDDInfo", "scriptPubKey,leaves,merkle_root")
+
+def p2mrdd_construct(scripts):
+    """Construct a P2MRDD output (DoubleDummy exercise): a witness v13 output committing to the Merkle root
+    of a script tree, with no key path. The script tree is the same as in taproot_construct().
+
+    The control block for a leaf is bytes([leaf.version]) + leaf.merklebranch.
+
+    Returns: a P2MRDDInfo object
+    """
+    assert scripts
+    ret, h = taproot_tree_helper(scripts)
+    leaves = dict((name, TaprootLeafInfo(script, version, merklebranch, leaf)) for name, version, script, merklebranch, leaf in ret)
+    return P2MRDDInfo(CScript([OP_13, h]), leaves, h)
+
 def is_op_success(o):
     return o == 0x50 or o == 0x62 or o == 0x89 or o == 0x8a or o == 0x8d or o == 0x8e or (o >= 0x7e and o <= 0x81) or (o >= 0x83 and o <= 0x86) or (o >= 0x95 and o <= 0x99) or (o >= 0xbb and o <= 0xfe)

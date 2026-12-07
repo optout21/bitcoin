@@ -126,6 +126,16 @@ struct PayToAnchor : public WitnessUnknown
     };
 };
 
+/** P2MRDD (DoubleDummy exercise): a witness v13 program, the 32-byte Merkle root of a script tree (no key path).
+ *  It is a WitnessUnknown with a defined meaning (like PayToAnchor), so code handling generic witness
+ *  programs (e.g. address encoding) works for it unchanged. */
+struct WitnessV13P2MRDD : public WitnessUnknown
+{
+    explicit WitnessV13P2MRDD(const uint256& merkle_root) : WitnessUnknown(WITNESS_VERSION_P2MRDD, std::vector<unsigned char>(merkle_root.begin(), merkle_root.end())) {}
+
+    uint256 GetMerkleRoot() const { return uint256{GetWitnessProgram()}; }
+};
+
 /**
  * A txout script categorized into standard templates.
  *  * CNoDestination: Optionally a script, no corresponding address.
@@ -136,10 +146,11 @@ struct PayToAnchor : public WitnessUnknown
  *  * WitnessV0KeyHash: TxoutType::WITNESS_V0_KEYHASH destination (P2WPKH address)
  *  * WitnessV1Taproot: TxoutType::WITNESS_V1_TAPROOT destination (P2TR address)
  *  * PayToAnchor: TxoutType::ANCHOR destination (P2A address)
+ *  * WitnessV13P2MRDD: TxoutType::WITNESS_V13_P2MRDD destination (P2MRDD address, DoubleDummy exercise)
  *  * WitnessUnknown: TxoutType::WITNESS_UNKNOWN destination (P2W??? address)
  *  A CTxDestination is the internal data type encoded in a bitcoin address
  */
-using CTxDestination = std::variant<CNoDestination, PubKeyDestination, PKHash, ScriptHash, WitnessV0ScriptHash, WitnessV0KeyHash, WitnessV1Taproot, PayToAnchor, WitnessUnknown>;
+using CTxDestination = std::variant<CNoDestination, PubKeyDestination, PKHash, ScriptHash, WitnessV0ScriptHash, WitnessV0KeyHash, WitnessV1Taproot, PayToAnchor, WitnessV13P2MRDD, WitnessUnknown>;
 
 /** Check whether a CTxDestination corresponds to one with an address. */
 bool IsValidDestination(const CTxDestination& dest);

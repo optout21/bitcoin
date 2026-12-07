@@ -63,6 +63,9 @@ inline constexpr uint32_t LOCKTIME_MAX = 0xFFFFFFFFU;
 // has meanings independent of the script
 inline constexpr unsigned int ANNEX_TAG = 0x50;
 
+// Witness version of P2MRDD outputs (DoubleDummy exercise): 13, for bech32m addresses starting with "bc1d".
+inline constexpr int WITNESS_VERSION_P2MRDD{13};
+
 // Validation weight per passing signature (Tapscript only, see BIP 342).
 inline constexpr int64_t VALIDATION_WEIGHT_PER_SIGOP_PASSED{50};
 
@@ -560,6 +563,9 @@ public:
     bool IsWitnessProgram(int& version, std::vector<unsigned char>& program) const;
 
     bool IsPayToTaproot() const;
+
+    /** Whether this is a P2MRDD output script (DoubleDummy exercise): OP_13 <32-byte Merkle root>. */
+    bool IsPayToP2MRDD() const;
 
     /** Called by IsStandardTx and P2SH/BIP62 VerifyScript (which makes it consensus-critical). */
     bool IsPushOnly(const_iterator pc) const;
