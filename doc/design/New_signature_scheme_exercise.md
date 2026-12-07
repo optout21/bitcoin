@@ -467,6 +467,183 @@ mined in block 102.)
 
 ## Lesson 4: Wallet support
 
-TODO
+The goal is that the wallet can handle P2MRDD outputs end-to-end with its usual RPCs: generate P2MRDD addresses
+(`getnewaddress "" p2mrdd`), detect incoming payments and show them in the balance, and spend them
+(e.g. with `sendtoaddress`), without external tools.
+
+The wallet treats DoubleDummy keys as opaque: it only uses the interface of the scheme (Lesson 1): generating a
+random key, getting its public key, and signing. It doesn't rely on how DoubleDummy works internally (e.g. that it
+consists of secp256k1 keys), as this wouldn't be possible with a real PQ scheme either.
+
+### Scope
+
+In scope:
+
+- Stand-alone (non-HD) DoubleDummy keys, generated randomly, and stored in the wallet (also encrypted).
+- Output descriptors for P2MRDD outputs with DoubleDummy keys.
+- A new address type, `p2mrdd`.
+- Signing P2MRDD spends, and estimating their size (for coin selection and fees).
+- The RPCs that sign transactions directly: `sendtoaddress`, `sendmany`, `signrawtransactionwithwallet`, `bumpfee`.
+
+Out of scope (possible extensions):
+
+- HD (deterministic) derivation of DoubleDummy keys. BIP32 is specific to secp256k1 keys, and is not used.
+- PSBT support (new PSBT fields for DoubleDummy keys and signatures, and P2MRDD leaves). Without it, the RPCs that
+work with PSBTs (`send`, `sendall`, `walletcreatefundedpsbt`, `walletprocesspsbt`, `descriptorprocesspsbt`)
+can't sign P2MRDD inputs.
+- Other leaf types in P2MRDD trees (e.g. BIP340 keys, timelocks, miniscript).
+- A key pool of pre-generated keys, external signers, and legacy (non-descriptor) wallets.
+
+### Keys
+
+- A DoubleDummy private key is generated randomly (`doubledummy::DDKey::MakeNewKey()`), and is used and stored as an
+opaque 64-byte value; the public key is an opaque 64-byte value.
+- There is no derivation: every new address has a new, independent key. As with wallets before HD wallets,
+**a backup only contains the keys that existed when it was made**, so the wallet has to be backed up again after
+new P2MRDD addresses are created (including change addresses).
+- Encodings, in descriptors and RPCs:
+  - public key: 128 hex characters;
+  - private key: Base58Check of the version byte `0xdd` followed by the 64 bytes
+  (like WIF, but with its own version byte, and the same on all networks).
+
+### Descriptors
+
+Two new descriptor functions:
+
+- `ddpk(DDKEY)`: a leaf script with a DoubleDummy key, `<DD pubkey> OP_CHECKDDSIG`. Only allowed as a leaf of `mrdd()`.
+`DDKEY` is a DoubleDummy public key (hex) or private key (Base58Check), as above.
+There are no derivation paths, ranges (`*`), or key origin info.
+- `mrdd(TREE)`: a P2MRDD output (Lesson 3), with a script tree written as in `tr()`:
+either a single leaf, or `{TREE,TREE}` for a branch. Unlike `tr()`, there is no internal key.
+
+Examples:
+
+```
+mrdd(ddpk(<128 hex chars>))                      # single leaf, public key (watch-only)
+mrdd(ddpk(<Base58Check private key>))            # single leaf, private key
+mrdd({ddpk(<key A>),ddpk(<key B>)})              # two leaves
+```
+
+`mrdd()` descriptors are not ranged. They expand to the P2MRDD scriptPubKey `OP_13 <Merkle root>`, and provide the
+spend data (leaf scripts and control blocks) and the DoubleDummy private keys (if known) to the signing provider.
+They are "solvable" (the wallet can produce a witness, given the private keys), and have a maximum satisfaction size.
+When converted to a string without private keys, private keys are replaced by public keys.
+
+Descriptor inference (`InferDescriptor()`, used e.g. by `getaddressinfo` and `decodescript`): a P2MRDD scriptPubKey
+is inferred as `mrdd()` if the signing provider knows its spend data and all leaves are `ddpk()` scripts,
+otherwise as `addr()` (or `raw()`).
+
+### Wallet storage
+
+Descriptor wallets store each descriptor with its private keys stored separately. DoubleDummy private keys are stored
+in new database records, analogous to the existing ones for secp256k1 keys:
+
+- `walletdescriptorddkey`: descriptor ID and DoubleDummy public key -> private key (and a checksum);
+- `walletdescriptorddckey`: the same, encrypted with the wallet's master key (when the wallet is encrypted),
+in the same way as other private keys.
+
+`DescriptorScriptPubKeyMan` keeps the DoubleDummy keys (plain or encrypted) besides its secp256k1 keys, and handles
+them in encryption, unlocking, locking, and in the signing provider it creates.
+
+### Address type and address generation
+
+- A new output type `OutputType::P2MRDD`, named `p2mrdd`, usable in `getnewaddress`, `getrawchangeaddress`,
+`-addresstype`, and `-changetype`. The default address type is unchanged.
+- The type is only available when the `checkddsig` deployment (Lessons 2 and 3) is enabled on the chain
+(regtest, custom signets); elsewhere, using it gives an error.
+- As the descriptors are not ranged, there are no active P2MRDD descriptors. Instead, each `getnewaddress` or
+`getrawchangeaddress` with the `p2mrdd` type:
+  1. generates a new random DoubleDummy key;
+  2. adds a new descriptor `mrdd(ddpk(KEY))` to the wallet (as with `importdescriptors`, without rescan);
+  3. returns its address. (`getnewaddress` also adds the address to the address book, with the label, as usual.)
+- An encrypted wallet must be unlocked to create a P2MRDD address, as the new key has to be encrypted.
+- Change: the wallet considers an output change if it belongs to the wallet but its address is not in the address
+book. P2MRDD change addresses are not added to the address book, so this works without changes.
+- Incoming payments are detected from the scriptPubKeys of the wallet's descriptors, as for other types.
+- As every P2MRDD address is a separate descriptor, the wallet gets one more descriptor per address. This is fine for
+the exercise; a real implementation might store many keys in a single descriptor or key store.
+
+### Importing and exporting
+
+- `importdescriptors` accepts `mrdd()` descriptors, with private keys (for spending) or public keys (watch-only),
+e.g. to import a key generated elsewhere, or into another wallet. They are not ranged, so `range` and `next_index`
+are not used.
+- `listdescriptors` lists the `mrdd()` descriptors of the wallet; with `private=true`, with the private keys.
+This, or a backup of the wallet file, is how the keys are backed up.
+
+### Signing
+
+In `src/script/sign.cpp` and `src/script/signingprovider.h`, `.cpp`:
+
+1. **Spend data and keys.** Signing providers can look up P2MRDD spend data by Merkle root (the leaf scripts with
+their control blocks; like `TaprootSpendData`, without the internal key), and DoubleDummy private keys by public key.
+`FlatSigningProvider` stores both, filled by `mrdd()` descriptors, and merges them.
+2. **Signature creation.** A new `BaseSignatureCreator::CreateDDSig()`, for a DoubleDummy public key and a leaf hash:
+   - `MutableTransactionSignatureCreator`: looks up the private key, computes the signature message as for
+   `OP_CHECKDDSIG` (BIP341/342, `SigVersion::TAPSCRIPT`, with the leaf hash), signs with `DDKey::Sign()` with random
+   auxiliary data, and appends the hash type unless it is `SIGHASH_DEFAULT`;
+   - `DummySignatureCreator` (for size estimation): returns a dummy signature of the same size
+   (128 bytes, or 129 with a hash type).
+3. **Producing the witness.** For `TxoutType::WITNESS_V13_P2MRDD`, `ProduceSignature()` takes the spend data for the
+Merkle root, and tries the leaves (smallest witness first). A leaf can be signed if it matches the template
+`<64-byte DD pubkey> OP_CHECKDDSIG`, and the signature can be created. The witness is `<sig> <script> <control block>`.
+4. **Signature data.** `SignatureData` stores created DoubleDummy signatures (by public key and leaf hash), so that
+signatures from several signing providers can be combined.
+
+After signing, the input is verified with the standard script verification flags, which include
+`SCRIPT_VERIFY_CHECKDDSIG` and `SCRIPT_VERIFY_P2MRDD`.
+
+### Size estimation
+
+Coin selection and fee calculation need the maximum size of an input's witness. For an `mrdd()` descriptor it is the
+maximum over its leaves of:
+
+```
+1                                     # number of witness elements
++ 1 + 129                             # signature (with hash type)
++ compact_size(len(script)) + 66      # leaf script: push of the 64-byte key (1 + 64), OP_CHECKDDSIG (1)
++ 1 + 1 + 32 * depth                  # control block
+```
+
+e.g. 1 + 130 + 67 + 2 = 200 bytes (weight units) for a single leaf (depth 0).
+
+### RPCs
+
+No new RPCs are needed:
+
+- `getnewaddress`, `getrawchangeaddress`: with the `p2mrdd` type, return new `bc1d...`/`tb1d...`/`bcrt1d...` addresses.
+- `getaddressinfo`: `ismine`, `solvable`, and `desc` (`mrdd(...)`) for the wallet's P2MRDD addresses.
+- `listdescriptors`, `importdescriptors`, `getdescriptorinfo`, `deriveaddresses`: `mrdd()` descriptors.
+- `sendtoaddress`, `sendmany`, `signrawtransactionwithwallet`, `bumpfee`: spend P2MRDD outputs.
+
+### Implementation notes
+
+- `src/doubledummy/`: encoding and decoding of private keys (Base58Check).
+- `src/script/descriptor.cpp`: a DoubleDummy key provider, and the `ddpk()` and `mrdd()` descriptors (parsing,
+expansion with spend data and keys, string conversion with and without private keys, maximum satisfaction size,
+inference), reusing the `tr()` tree parsing.
+- `src/script/signingprovider.h`, `.cpp`: P2MRDD spend data and DoubleDummy keys in signing providers.
+- `src/script/sign.h`, `.cpp`: `CreateDDSig()`, P2MRDD signing in `ProduceSignature()`, DoubleDummy signatures in
+`SignatureData`.
+- `src/outputtype.h`, `.cpp`: `OutputType::P2MRDD`.
+- `src/wallet/walletdb.h`, `.cpp`: the new database records.
+- `src/wallet/scriptpubkeyman.h`, `.cpp`: DoubleDummy keys in `DescriptorScriptPubKeyMan` (storage, encryption,
+signing provider).
+- `src/wallet/wallet.cpp`, `src/wallet/rpc/`: creating P2MRDD addresses (new key and descriptor), and accepting the
+`p2mrdd` type only where the deployment is enabled.
+
+### Testing
+
+- Unit tests: private key encoding; `ddpk()` and `mrdd()` descriptors (parsing, errors, expansion to the expected
+scripts and addresses, string conversion with and without private keys, inference); signing a P2MRDD spend with a
+`FlatSigningProvider` from a descriptor, and verifying it; dummy signature size and maximum satisfaction size
+against real witnesses; storing and loading DoubleDummy keys in the wallet database, also encrypted.
+- Functional test on regtest (`wallet_p2mrdd.py`): `getnewaddress` and `getrawchangeaddress` with the `p2mrdd` type;
+receive coins, and check the balance and `getaddressinfo`; spend with `sendtoaddress` and `sendmany`, also with
+P2MRDD change (and check that it is recognized as change); `signrawtransactionwithwallet`; `bumpfee`;
+encrypted wallets (locked and unlocked); `listdescriptors` and `importdescriptors` into another wallet (with private
+keys to spend, and watch-only); the keys survive a wallet reload; PSBT RPCs fail cleanly for P2MRDD inputs.
+- Manual test on a custom signet: extend the Lesson 3 steps, with a P2MRDD address from node B's wallet,
+and spending it back to node A's wallet.
 
 
