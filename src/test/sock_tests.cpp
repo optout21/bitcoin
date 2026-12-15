@@ -128,7 +128,7 @@ struct TcpSocketPair {
         constexpr ssize_t msg_len = 4;
         char recv_buf[10];
 
-        BOOST_CHECK_EQUAL(sender.Send(msg, msg_len, 0), msg_len);
+        BOOST_REQUIRE_EQUAL(sender.Send(msg, msg_len, 0), msg_len);
         // TCP may deliver the data in several pieces
         ssize_t received{0};
         while (received < msg_len) {
